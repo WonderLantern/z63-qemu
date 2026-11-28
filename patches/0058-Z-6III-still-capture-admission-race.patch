@@ -1,0 +1,313 @@
+From ab684936002ea05b2867c6626f2e84a8ba9af570 Mon Sep 17 00:00:00 2001
+From: 71031123 <71031123@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 00:31:55 +0800
+Subject: [PATCH] Z 6III: preserve still capture admission across bounded reset
+ across reset
+
+Latch source 0x200 through the finite still-input window and validate geometry against the submitted producer before DMA arrives. Keep the admission edge until the consumer owns it.
+---
+ hw/arm/nikon-z63-z9lab.c | 130 ++++++++++++++++++++++++++++++++-------
+ hw/arm/nikon-z63-z9lab.h |   2 +
+ hw/arm/nikon-z9-d980.h   |  13 +++-
+ 3 files changed, 123 insertions(+), 22 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-z9lab.c b/hw/arm/nikon-z63-z9lab.c
+index 359fc01..2ff9bc7 100644
+--- a/hw/arm/nikon-z63-z9lab.c
++++ b/hw/arm/nikon-z63-z9lab.c
+@@ -654,6 +654,8 @@ struct NikonZ9State {
+     bool z63_sensor_vd;                /* z63-sensor-vd */
+     bool z63_still;                    /* z63-still-capture */
+     uint64_t z63_still_ends;           /* still frames ended with their data */
++    bool z63_still_source200_seen;
++    bool z63_still_window_consumed;
+     bool z63_sensor_started;           /* capture timing has run */
+     uint64_t z63_sensor_frames;
+     uint8_t *raw_pipeline_cache[3];
+@@ -732,6 +734,7 @@ struct NikonZ9State {
+     bool primary_d980_source_notify_model;
+     uint64_t primary_d980_source_notifications;
+     bool primary_d980_prepared_start_model, primary_d980_prepared;
++    bool primary_d980_single_source200_latched;
+     uint64_t primary_d980_prepare_requests, primary_d980_prepared_starts, primary_d980_prepare_cancelled;
+     bool engine15e2_preflight_model, engine15e2_last_count_only;
+     uint64_t engine15e2_count_consumed[7], engine15e2_count_jobs, engine15e2_thumbnail_consumed;
+@@ -11300,7 +11303,13 @@ static bool primary_bounded_reset_write(NikonZ9State *s, hwaddr addr,
+         s->video_primary_boundaries_cancels += !!s->video_primary_boundaries_pending;
+         s->video_primary_boundaries_pending = 0;
+         s->raw_primary_pending = 0;
+-        primary_d980_single_cancel(s);
++        if (s->z63_still && !s->primary_d980_single_armed &&
++            s->primary_d980_prepared && s->z63_still_source200_seen &&
++            !s->z63_still_window_consumed) {
++            s->primary_capture_deferred = false;
++        } else {
++            primary_d980_single_cancel(s);
++        }
+         s->primary_d980_cancelled += !!s->primary_d980_pending;
+         s->primary_d980_pending = 0;
+         s->primary_d980_slot = 0;
+@@ -12079,12 +12088,19 @@ static bool engine150c_control_write(NikonZ9State *s, hwaddr addr,
+         }
+         if (s->primary_d980_single_model && (value & 0x4000) && !video_raw_descriptor(s)) {
+             bool prepared = s->primary_d980_prepared;
++            bool source200_seen = s->z63_still && s->z63_still_source200_seen &&
++                                  !s->z63_still_window_consumed;
+             s->primary_d980_prepared = false;
++            s->z63_still_source200_seen = false;
++            if (s->z63_still) {
++                s->z63_still_window_consumed = true;
++            }
+             primary_d980_single_cancel(s);
+             s->primary_d980_input_epoch++;
+             if (s->primary_d980_prepared_start_model && prepared &&
+                 (!s->event_timing_active || s->primary_d980_live_single_model)) {
+                 s->primary_d980_prepared_starts++;
++                s->primary_d980_single_source200_latched = source200_seen;
+                 primary_d980_single_arm(s);
+             }
+         }
+@@ -13533,6 +13549,9 @@ static void engine1540_wait_cancel(NikonZ9State *s)
+ }
+ 
+ static bool engine153_future_source(NikonZ9State *s, uint64_t source);
++static bool primary_d980_effective_geometry(NikonZ9State *s, bool validate_only,
++                                            unsigned *format, unsigned *width,
++                                            unsigned *height, unsigned *stride);
+ static bool engine151_capture_pixels(NikonZ9State *s, unsigned i, bool validate_only)
+ {
+     const uint32_t *c = s->engine151_config[i];
+@@ -13540,13 +13559,18 @@ static bool engine151_capture_pixels(NikonZ9State *s, unsigned i, bool validate_
+     unsigned ow = c[0x450 / 4] & 0x3fff, oh = c[0x450 / 4] >> 16;
+     unsigned cx = c[0x454 / 4] & 0x3fff, cy = c[0x454 / 4] >> 16;
+     unsigned pitch = c[0x430 / 4], stride = c[0x480 / 4];
+-    unsigned bits = s->primary_d980_packed14_model && s->primary_d980_cache_format == 1 ? 14 : 12;
++    unsigned ref_format = 0, ref_w = 0, ref_h = 0, ref_stride = 0;
++    if (!primary_d980_effective_geometry(s, validate_only, &ref_format,
++                                         &ref_w, &ref_h, &ref_stride)) {
++        return false;
++    }
++    unsigned bits = s->primary_d980_packed14_model && ref_format == 1 ? 14 : 12;
+     unsigned white = (1u << bits) - 1;
+     uint64_t source = c[0x900 / 4] | ((uint64_t)c[0x904 / 4] << 32);
+     uint64_t yaddr = c[0x980 / 4] | ((uint64_t)c[0x984 / 4] << 32);
+     uint64_t uvaddr = c[0x9c0 / 4] | ((uint64_t)c[0x9c4 / 4] << 32);
+     uint64_t inbytes = (uint64_t)pitch * ih, plane = (uint64_t)stride * oh;
+-    if (i != 0 || s->engine151_pending[i] || !s->primary_d980_frames ||
++    if (i != 0 || s->engine151_pending[i] ||
+         (!validate_only && s->engine151_capture_consumed_frame == s->primary_d980_frames) ||
+         /* Validation may precede the submitted producer. The queue then
+          * binds the matching153 bank; actual processing still requires its
+@@ -13556,8 +13580,8 @@ static bool engine151_capture_pixels(NikonZ9State *s, unsigned i, bool validate_
+         c[0x200 / 4] != 0x10000 || c[0x204 / 4] || c[0x60 / 4] || c[0x64 / 4] ||
+         c[0x218 / 4] != 1 || (c[0x21c / 4] != 1 && c[0x21c / 4] != 3) || c[0x220 / 4] != 19 ||
+         !iw || !ih || !ow || !oh || ((iw | ih | ow | oh | cx | cy | stride) & 1) ||
+-        iw != s->primary_d980_cache_width || ih != s->primary_d980_cache_height ||
+-        pitch != s->primary_d980_cache_stride || pitch < (iw * bits + 7) / 8 ||
++        iw != ref_w || ih != ref_h ||
++        pitch != ref_stride || pitch < (iw * bits + 7) / 8 ||
+         cx > iw || cy > ih || ow > iw - cx || oh > ih - cy ||
+         stride < ow || stride != c[0x484 / 4] || stride > 16384 ||
+         !inbytes || inbytes > 128 * MiB || !plane || plane > 64 * MiB ||
+@@ -14810,6 +14834,50 @@ static void engine153_deferred_try(NikonZ9State *s);
+ #include "nikon-z9-d980.h"
+ #include "nikon-z9-jpeg.h"
+ 
++static bool primary_d980_submitted_geometry(NikonZ9State *s, unsigned *format,
++                                            unsigned *width, unsigned *height,
++                                            unsigned *stride)
++{
++    if (!s->engine153_deferred_input_model || !s->primary_d980_submits) {
++        return false;
++    }
++    const uint32_t *d = s->primary_d980_submitted;
++    unsigned bank = d[7];
++    if (bank > 1) {
++        return false;
++    }
++    for (unsigned slot = 0; slot < 4; slot++) {
++        unsigned at = 12 + bank * 8 + slot * 2;
++        if (slot && !d[at] && !d[at + 1]) {
++            continue;
++        }
++        uint64_t encoded, physical;
++        if (!primary_d980_description(s, d, slot, width, height, stride,
++                                      &encoded, &physical)) {
++            return false;
++        }
++    }
++    *format = d[0];
++    return true;
++}
++
++static bool primary_d980_effective_geometry(NikonZ9State *s, bool validate_only,
++                                            unsigned *format, unsigned *width,
++                                            unsigned *height, unsigned *stride)
++{
++    if (s->primary_d980_frames && s->primary_d980_cache) {
++        *format = s->primary_d980_cache_format;
++        *width = s->primary_d980_cache_width;
++        *height = s->primary_d980_cache_height;
++        *stride = s->primary_d980_cache_stride;
++        return true;
++    }
++    if (!validate_only) {
++        return false;
++    }
++    return primary_d980_submitted_geometry(s, format, width, height, stride);
++}
++
+ 
+ #include "nikon-z9-thumbnail-nv16.h"
+ #include "nikon-expeed-video-preview.h"
+@@ -15219,16 +15287,25 @@ static void engine153_irq_update(NikonZ9State *s, unsigned bank)
+  * below still requires a new actual DMA to that exact physical address. */
+ static bool engine153_future_source(NikonZ9State *s, uint64_t source)
+ {
+-    const uint32_t *d=s->primary_d980_submitted;
+-    if (!s->engine153_deferred_input_model || !s->primary_d980_submits ||
+-        d[7]>1 || d[0]!=s->primary_d980_cache_format ||
+-        (d[1]>>16)!=s->primary_d980_cache_width ||
+-        (d[2]>>16)!=s->primary_d980_cache_height ||
+-        d[4]!=s->primary_d980_cache_stride) { return false; }
+-    for (unsigned slot=0;slot<4;slot++) {
+-        unsigned at=12+d[7]*8+slot*2;
+-        uint64_t encoded=d[at] | ((uint64_t)d[at+1]<<32);
+-        if (encoded==source+UINT64_C(0x400000000)) { return true; }
++    const uint32_t *d = s->primary_d980_submitted;
++    unsigned fmt, w, h, stride;
++    if (!s->engine153_deferred_input_model || !s->primary_d980_submits || d[7] > 1) {
++        return false;
++    }
++    if (s->primary_d980_frames && s->primary_d980_cache) {
++        if (d[0] != s->primary_d980_cache_format ||
++            (d[1] >> 16) != s->primary_d980_cache_width ||
++            (d[2] >> 16) != s->primary_d980_cache_height ||
++            d[4] != s->primary_d980_cache_stride) {
++            return false;
++        }
++    } else if (!primary_d980_submitted_geometry(s, &fmt, &w, &h, &stride)) {
++        return false;
++    }
++    for (unsigned slot = 0; slot < 4; slot++) {
++        unsigned at = 12 + d[7] * 8 + slot * 2;
++        uint64_t encoded = d[at] | ((uint64_t)d[at + 1] << 32);
++        if (encoded == source + UINT64_C(0x400000000)) { return true; }
+     }
+     return false;
+ }
+@@ -15241,6 +15318,7 @@ static bool engine153_frame_pass(NikonZ9State *s, unsigned bank, bool validate_o
+     uint64_t target = c[0xdc / 4] | ((uint64_t)c[0xd8 / 4] << 32);
+     if (s->engine153_inplace_identity_model) { target = source; }
+     uint8_t descriptor[0x7c0];
++    unsigned ref_format = 0, ref_w = 0, ref_h = 0, ref_stride = 0;
+     if (!(s->engine153_frame_pass_model || s->engine153_inplace_identity_model) || (bank != 1 && !s->engine153_alternate_bank_model) || s->engine153_pending[bank] ||
+         c[4 / 4] || c[0] || c[0x10 / 4] || c[0x14 / 4] || c[0x18 / 4] ||
+         c[0x24 / 4] || c[0x44 / 4] != 1 || c[0x50 / 4] ||
+@@ -15248,7 +15326,7 @@ static bool engine153_frame_pass(NikonZ9State *s, unsigned bank, bool validate_o
+         c[0x74 / 4] != 1 || c[0x94 / 4] != 1 ||
+         c[0x78 / 4] || c[0x7c / 4] || c[0x80 / 4] ||
+         c[0x98 / 4] || c[0x9c / 4] || c[0xa0 / 4] ||
+-        !s->primary_d980_frames || !s->primary_d980_cache ||
++        !primary_d980_effective_geometry(s, validate_only, &ref_format, &ref_w, &ref_h, &ref_stride) ||
+         (!validate_only && (s->engine153_consumed_dma_frame[bank] == s->primary_d980_frames ||
+         (s->engine153_alternate_bank_model &&
+          MAX(s->engine153_consumed_dma_frame[0], s->engine153_consumed_dma_frame[1]) == s->primary_d980_frames))) ||
+@@ -15262,12 +15340,12 @@ static bool engine153_frame_pass(NikonZ9State *s, unsigned bank, bool validate_o
+     unsigned width = dimensions & 0x3fff, height = (dimensions >> 16) & 0x3fff;
+     unsigned pitch = ldl_le_p(descriptor + 4) & 0x7fff;
+     size_t bytes = (size_t)pitch * height;
+-    if ((ldl_le_p(descriptor) & 3) != s->primary_d980_cache_format ||
+-        (s->primary_d980_cache_format != 2 &&
+-         !(s->primary_d980_cache_format == 1 && s->primary_d980_packed14_model &&
++    if ((ldl_le_p(descriptor) & 3) != ref_format ||
++        (ref_format != 2 &&
++         !(ref_format == 1 && s->primary_d980_packed14_model &&
+            s->engine153_inplace_identity_model)) ||
+-        width != s->primary_d980_cache_width || height != s->primary_d980_cache_height ||
+-        pitch != s->primary_d980_cache_stride || !bytes || bytes > 128 * MiB ||
++        width != ref_w || height != ref_h ||
++        pitch != ref_stride || !bytes || bytes > 128 * MiB ||
+         (source & 31) || (target & 31) ||
+         source < UINT64_C(0x800000000) || target < UINT64_C(0x800000000) ||
+         source > UINT64_C(0x900000000) - bytes || target > UINT64_C(0x900000000) - bytes ||
+@@ -20233,11 +20311,21 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
+             bool stopped_source = s->event1508_stop_model && group == 0 &&
+                 (addr & 4) && (value & s->event_control_1508[0] & 1) &&
+                 s->event_timing_active;
++            uint32_t prev_g3 = s->event_control_1508[3];
+             if (addr & 4) {
+                 s->event_control_1508[group] &= ~value;
+             } else {
+                 s->event_control_1508[group] |= value;
+             }
++            if (group == 3 && s->z63_still) {
++                if (!(prev_g3 & 0x200) && (s->event_control_1508[3] & 0x200)) {
++                    s->z63_still_window_consumed = false;
++                }
++                if (!s->z63_still_window_consumed && s->primary_d980_prepared &&
++                    (s->event_control_1508[3] & 0x201) == 0x201) {
++                    s->z63_still_source200_seen = true;
++                }
++            }
+             fprintf(stderr, "Z9_1508_CONTROL group=%u state=%x (no output producer)\n",
+                     group, s->event_control_1508[group]);
+             event_timing_update(s);
+diff --git a/hw/arm/nikon-z63-z9lab.h b/hw/arm/nikon-z63-z9lab.h
+index a9a4284..022cdea 100644
+--- a/hw/arm/nikon-z63-z9lab.h
++++ b/hw/arm/nikon-z63-z9lab.h
+@@ -184,6 +184,8 @@ static const char z63_z9lab_default_props[] =
+     "engine15e2-config-model=on;"
+     "engine153-config-model=on;"
+     "engine153-inplace-identity-model=on;"
++    "engine153-alternate-bank-model=on;"
++    "engine153-deferred-input-model=on;"
+     "engine151-capture-pixels-model=on;"
+     "engine151-average-result-model=on;"
+     "engine15e2-jpeg-model=on;"
+diff --git a/hw/arm/nikon-z9-d980.h b/hw/arm/nikon-z9-d980.h
+index b65191d..6ed66ab 100644
+--- a/hw/arm/nikon-z9-d980.h
++++ b/hw/arm/nikon-z9-d980.h
+@@ -190,8 +190,10 @@ static void primary_d980_single_cancel(NikonZ9State *s)
+     s->primary_capture_deferred = false;
+     s->primary_d980_prepare_cancelled += s->primary_d980_prepared;
+     s->primary_d980_prepared = false;
++    s->z63_still_source200_seen = false;
+     s->primary_d980_single_cancelled += s->primary_d980_single_armed;
+     s->primary_d980_single_armed = false;
++    s->primary_d980_single_source200_latched = false;
+     if (s->primary_d980_single_timer) { timer_del(s->primary_d980_single_timer); }
+ }
+ 
+@@ -210,9 +212,13 @@ static void primary_d980_single_tick(void *opaque)
+      * input pacing are hypotheses, not physical exposure/readout timing.
+      * A later mode0 may release preparation; only actual stop/reset cancels
+      * this separate input. Never fabricate a front/status result. */
+-    if ((s->event_control_1508[3] & 0x201) == 0x201 &&
++    bool source_ready = (s->event_control_1508[3] & 0x201) == 0x201 ||
++        (s->z63_still && s->primary_d980_single_source200_latched &&
++         (s->event_control_1508[3] & 1));
++    if (source_ready &&
+         primary_d980_receive(s, true)) {
+         s->primary_d980_single_armed = false;
++        s->primary_d980_single_source200_latched = false;
+         s->primary_d980_single_epoch = s->primary_d980_input_epoch;
+         s->primary_d980_single_frames++;
+         if (s->z63_still) {
+@@ -281,6 +287,11 @@ static void primary_d980_single_mode(NikonZ9State *s, unsigned channel,
+             s->primary_d980_prepared = true;
+             s->primary_d980_prepare_requests++;
+         }
++        if (s->z63_still && s->primary_d980_prepared &&
++            (s->event_control_1508[3] & 0x201) == 0x201 &&
++            !s->z63_still_window_consumed) {
++            s->z63_still_source200_seen = true;
++        }
+         return;
+     }
+     if (!s->primary_d980_input_epoch ||
+-- 
+2.43.0
+
