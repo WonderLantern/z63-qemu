@@ -1,0 +1,742 @@
+From 04e243de2a29a670835a589538f7bf7983ba6738 Mon Sep 17 00:00:00 2001
+From: 71031123 <71031123@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 00:31:55 +0800
+Subject: [PATCH] Z 6III: body MCU 50 MHz clock tree, TIM10 capture throttle, and M4 local reset
+ reset
+
+Use a 50 MHz body MCU clock and a 1 ms TIM10 capture interval. Gate shutter motion on armed capture channels, contain SYSRESETREQ to the M4, keep synthetic link keepalive disabled by default, and preserve the 150c frame-end contract. Exclude the local IoExp diagnostic probe.
+---
+ hw/arm/nikon-z63-stm32.h   | 234 +++++++++++++++++++++++++++++++---
+ hw/arm/nikon-z63-z9lab.c   |   4 +-
+ hw/arm/nikon-z63.c         | 251 +++++++++++++++++++++++++++++++++++++
+ hw/timer/stm32f2xx_timer.c |  35 +++++-
+ 4 files changed, 499 insertions(+), 25 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-stm32.h b/hw/arm/nikon-z63-stm32.h
+index 4dbcd39..7c699ba 100644
+--- a/hw/arm/nikon-z63-stm32.h
++++ b/hw/arm/nikon-z63-stm32.h
+@@ -69,7 +69,7 @@
+ #define Z63_STM32_CCM_SIZE      (64 * KiB)
+ #define Z63_STM32_BKPSRAM_BASE  0x40024000ULL
+ #define Z63_STM32_BKPSRAM_SIZE  (4 * KiB)
+-#define Z63_STM32_SYSCLK_HZ     180000000ULL
++#define Z63_STM32_SYSCLK_HZ     50000000ULL
+ #define Z63_STM32_NUM_IRQ       128             /* F4: up to 97 vectors past the core's */
+ 
+ #define Z63_STM32_RCC_BASE      0x40023800ULL
+@@ -136,6 +136,10 @@ struct Z63Stm32 {
+     ARMv7MState armv7m;
+     Clock *sysclk, *refclk;
+     QEMUTimer *dbg_timer;           /* TEMPORARY PROBE (remove) */
++    MemoryRegion aircr_mr;          /* 4-byte window on SCB->AIRCR */
++    MemoryRegion *scb_mr;           /* the region behind it */
++    hwaddr scb_off;
++    QEMUBH *mcu_reset_bh;           /* SYSRESETREQ -> MCU-only */
+     bool dbg_pins;                  /* TEMPORARY PROBE (remove) */
+ 
+     /* Whatever the board wired to a DMA stream: called when one is armed,
+@@ -254,7 +258,7 @@ static const hwaddr z63_stm32_tim_base[4] = {
+     0x40000000, 0x40000400, 0x40000800, 0x40000c00,
+ };
+ static const int z63_stm32_tim_irq[4] = { 28, 29, 30, 50 };
+-#define Z63_STM32_TIM_HZ 90000000
++#define Z63_STM32_TIM_HZ 50000000
+ 
+ /* The other timers, QEMU's general-purpose model for each (the advanced
+  * TIM1/TIM8 extras -- RCR, BDTR, complementary outputs -- are not
+@@ -271,16 +275,16 @@ static const struct {
+     uint64_t hz;
+     int cc;
+ } z63_stm32_tim_more[10] = {
+-    { "tim1",  0x40010000, -1, 180000000, 27 },
+-    { "tim8",  0x40010400, -2, 180000000, 46 },
+-    { "tim9",  0x40014000, 24, 180000000 },
+-    { "tim10", 0x40014400, -1, 180000000 },
+-    { "tim11", 0x40014800, 26, 180000000 },
+-    { "tim12", 0x40001800, 43, 90000000 },
+-    { "tim13", 0x40001c00, -2, 90000000 },
+-    { "tim14", 0x40002000, 45, 90000000 },
+-    { "tim6",  0x40001000, 54, 90000000 },
+-    { "tim7",  0x40001400, 55, 90000000 },
++    { "tim1",  0x40010000, -1, 50000000, 27 },
++    { "tim8",  0x40010400, -2, 50000000, 46 },
++    { "tim9",  0x40014000, 24, 50000000 },
++    { "tim10", 0x40014400, -1, 50000000 },
++    { "tim11", 0x40014800, 26, 50000000 },
++    { "tim12", 0x40001800, 43, 50000000 },
++    { "tim13", 0x40001c00, -2, 50000000 },
++    { "tim14", 0x40002000, 45, 50000000 },
++    { "tim6",  0x40001000, 54, 50000000 },
++    { "tim7",  0x40001400, 55, 50000000 },
+ };
+ 
+ /* DMA requests from a peripheral whose data register is at `par`: give it
+@@ -2525,6 +2529,155 @@ static uint32_t z63_stm32_reg_read(AddressSpace *as, hwaddr addr)
+     return v;
+ }
+ 
++
++/* ---- SCB->AIRCR: SYSRESETREQ resets this MCU, not the machine ----------
++ * QEMU's NVIC turns AIRCR.SYSRESETREQ into qemu_system_reset_request(), i.e. a
++ * machine-wide reset: the four A53s are reset too. On the part the request
++ * resets the MCU alone. The M4 firmware's abnormal-restart path ends with
++ * exactly that write (0x08051a54, SCB->AIRCR = 0x05fa0004), and resetting the
++ * A53s underneath itself is what turns it into F-12/F-13: the A53 then runs
++ * from a half-initialised state and dereferences a device window whose base is
++ * still 0 (0x000010000/0x00001000c/0x000010010/0x000010014), which stops the
++ * run. Evidence: work/20261119-插卡启动稳定修复/out/root_cause_cardboot.md.
++ *
++ * The window is four bytes wide, forwards everything else untouched, and the
++ * reset itself runs from a bottom half so no CPU state is changed from inside
++ * an MMIO handler. */
++#define Z63_SCB_AIRCR_ADDR     0xe000ed0cULL
++#define Z63_AIRCR_SYSRESETREQ  0x4u
++
++static MemTxResult z63_stm32_aircr_read(void *opaque, hwaddr off,
++                                        uint64_t *data, unsigned size,
++                                        MemTxAttrs attrs)
++{
++    Z63Stm32 *m = opaque;
++
++    return memory_region_dispatch_read(m->scb_mr, m->scb_off + off, data,
++                                       size_memop(size) | MO_LE, attrs);
++}
++
++/* ---- 0063: read-only fault probe (Z63_KEYPROBE=1) ----------------------
++ * Every access below is a read: no core register, no memory word, no NVIC
++ * bit and no timer is written. The probe exists to answer "what fault made
++ * the M4 ask for a reset, and what was the core doing" without guessing.
++ * The record lives in the MCU's own SRAM, which is a separate AddressSpace
++ * from the A53's, so address_space_read() on the CPU's AS is the only way
++ * to see it. */
++#define Z63_KEYPROBE_FAULT_ADDR  0x2003aa6cULL
++#define Z63_KEYPROBE_FAULT_WORDS 18             /* 0x00..0x47 */
++
++static bool z63_keyprobe_on(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *e = getenv("Z63_KEYPROBE");
++
++        on = (e && *e && strcmp(e, "0") != 0);
++    }
++    return on;
++}
++
++static void z63_keyprobe_core(const char *when, Z63Stm32 *m)
++{
++    CPUARMState *env = &m->armv7m.cpu->env;
++
++    error_report("Z63_KEYPROBE %-11s pc=%08x lr=%08x sp=%08x xpsr=%08x "
++                 "vtor=%08x exc=%d thumb=%d",
++                 when, env->regs[15], env->regs[14], env->regs[13],
++                 xpsr_read(env), env->v7m.vecbase[M_REG_NS],
++                 env->v7m.exception, env->thumb);
++}
++
++static void z63_keyprobe_fault(const char *when, Z63Stm32 *m)
++{
++    AddressSpace *as = cpu_get_address_space(CPU(m->armv7m.cpu), 0);
++    uint32_t w[Z63_KEYPROBE_FAULT_WORDS];
++    unsigned i;
++
++    memset(w, 0, sizeof(w));
++    address_space_read(as, Z63_KEYPROBE_FAULT_ADDR, MEMTXATTRS_UNSPECIFIED,
++                       w, sizeof(w));
++    error_report("Z63_KEYPROBE %-11s record @%08x (read-only)", when,
++                 (unsigned)Z63_KEYPROBE_FAULT_ADDR);
++    for (i = 0; i < Z63_KEYPROBE_FAULT_WORDS; i += 4) {
++        error_report("Z63_KEYPROBE   +%02x: %08x %08x %08x %08x",
++                     i * 4, w[i], w[i + 1], w[i + 2], w[i + 3]);
++    }
++    /* +0x10..+0x2c is the stacked exception frame in the firmware's own
++     * order: r0,r1,r2,r3,r12,lr,pc,xpsr. +0x40/+0x44 are MMFAR/MMARVALID
++     * per the 2026-11-19 reading; the probe prints them, it does not
++     * assume the layout is right. */
++    error_report("Z63_KEYPROBE   frame r0=%08x r1=%08x r2=%08x r3=%08x "
++                 "r12=%08x lr=%08x pc=%08x xpsr=%08x",
++                 w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
++    error_report("Z63_KEYPROBE   +30=%08x +34=%08x +38=%08x +3c=%08x "
++                 "mmfar(+40)=%08x mmarvalid(+44)=%08x",
++                 w[12], w[13], w[14], w[15], w[16], w[17]);
++}
++
++static void z63_stm32_mcu_reset_bh(void *opaque)
++{
++    Z63Stm32 *m = opaque;
++
++    if (z63_keyprobe_on()) {
++        z63_keyprobe_core("pre-reset", m);
++        z63_keyprobe_fault("pre-reset", m);
++    }
++    z63_stm32_reset(m);
++    /* 0063: a real M4 SYSRESETREQ resets the core and its system control
++     * block, not just the peripherals.
++     *
++     * device_cold_reset(DEVICE(&m->armv7m)) -- what stood here -- walks qdev
++     * *bus* children only (hw/core/qdev.c:259 -> hw/core/bus.c:96). The CPU,
++     * the NVIC and the SysTick are QOM children of the container with no bus
++     * under it, and armv7m has no reset handler of its own, so that call was
++     * a no-op for all three: the core kept executing the b . at 0x08051a6a
++     * after every reset request. Reset exactly the three pieces the reset
++     * request clears, core last so nothing clobbers its reset SP/PC.
++     *
++     * Deliberate deviation: the SPI/TIM/USART models are left running. 0062
++     * made this reset MCU-local precisely so the A53 side keeps its state;
++     * zeroing the SPI model would desynchronise it from the A53 end of the
++     * link. Revisit only if the reboot misbehaves. */
++    device_cold_reset(DEVICE(&m->armv7m.nvic));
++    device_cold_reset(DEVICE(&m->armv7m.systick[M_REG_NS]));
++    cpu_reset(CPU(m->armv7m.cpu));
++    if (z63_keyprobe_on()) {
++        z63_keyprobe_core("post-reset", m);
++    }
++}
++
++static MemTxResult z63_stm32_aircr_write(void *opaque, hwaddr off,
++                                         uint64_t value, unsigned size,
++                                         MemTxAttrs attrs)
++{
++    Z63Stm32 *m = opaque;
++
++    if ((value & Z63_AIRCR_SYSRESETREQ) && size == 4 && m->mcu_reset_bh) {
++        error_report("Z63_STM32: SYSRESETREQ at pc=0x%08x -> MCU-local reset "
++                     "(not a machine reset)", z63_stm32_pc());
++        if (z63_keyprobe_on()) {
++            z63_keyprobe_core("aircr-write", m);
++        }
++        value &= ~(uint64_t)Z63_AIRCR_SYSRESETREQ;
++        memory_region_dispatch_write(m->scb_mr, m->scb_off + off, value,
++                                     size_memop(size) | MO_LE, attrs);
++        qemu_bh_schedule(m->mcu_reset_bh);
++        return MEMTX_OK;
++    }
++    return memory_region_dispatch_write(m->scb_mr, m->scb_off + off, value,
++                                        size_memop(size) | MO_LE, attrs);
++}
++
++static const MemoryRegionOps z63_stm32_aircr_ops = {
++    .read_with_attrs = z63_stm32_aircr_read,
++    .write_with_attrs = z63_stm32_aircr_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
+ static void z63_stm32_debug(void *opaque)
+ {
+     Z63Stm32 *m = opaque;
+@@ -2816,7 +2969,7 @@ static void z63_stm32_shutter_tick(void *opaque)
+                          pwm->tim_ccr1, pwm->tim_ccr3);
+         }
+     }
+-    if (dir) {
++    if (dir && (m->tim[1].tim_dier & 0x06)) {
+         m->shutter.driven_ns += Z63_SHUTTER_TICK_NS;
+         if (m->shutter.driven_ns >= Z63_SHUTTER_STEP_NS) {
+             m->shutter.driven_ns = 0;
+@@ -2832,6 +2985,8 @@ static void z63_stm32_shutter_tick(void *opaque)
+                              m->shutter.steps);
+             }
+         }
++    } else {
++        m->shutter.driven_ns = 0;
+     }
+     timer_mod(m->shutter.timer,
+               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + Z63_SHUTTER_TICK_NS);
+@@ -2889,8 +3044,16 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
+                     name, Z63_STM32_GPIO_BASE + 0x400 * i, 0x400);
+     }
+ 
++    uint64_t sysclk_hz = Z63_STM32_SYSCLK_HZ;
++    const char *sysclk_env = getenv("Z63_MCU_SYSCLK_HZ");
++    if (sysclk_env && *sysclk_env) {
++        unsigned long long v = strtoull(sysclk_env, NULL, 0);
++        if (v >= 1000000ULL && v <= 400000000ULL) {
++            sysclk_hz = (uint64_t)v;
++        }
++    }
+     m->sysclk = clock_new(owner, "z63-mcu-sysclk");
+-    clock_set_hz(m->sysclk, Z63_STM32_SYSCLK_HZ);
++    clock_set_hz(m->sysclk, sysclk_hz);
+     m->refclk = clock_new(owner, "z63-mcu-refclk");
+     clock_set_mul_div(m->refclk, 8, 1);             /* HCLK / 8 */
+     clock_set_source(m->refclk, m->sysclk);
+@@ -2923,7 +3086,8 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
+          * service's first snapshot is a TIM10 match beyond ARR. */
+         qdev_prop_set_bit(DEVICE(&m->tim[i]), "ccr-wraps", true);
+         qdev_prop_set_uint64(DEVICE(&m->tim[i]), "clock-frequency",
+-                             Z63_STM32_TIM_HZ);
++                             sysclk_env && *sysclk_env ? sysclk_hz
++                                                       : Z63_STM32_TIM_HZ);
+         sbd = SYS_BUS_DEVICE(&m->tim[i]);
+         if (!sysbus_realize(sbd, errp)) {
+             return;
+@@ -2984,7 +3148,8 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
+          * service's first snapshot is a TIM10 match beyond ARR. */
+         qdev_prop_set_bit(DEVICE(&m->tim_more[i]), "ccr-wraps", true);
+         qdev_prop_set_uint64(DEVICE(&m->tim_more[i]), "clock-frequency",
+-                             z63_stm32_tim_more[i].hz);
++                             sysclk_env && *sysclk_env
++                             ? sysclk_hz : z63_stm32_tim_more[i].hz);
+         sbd = SYS_BUS_DEVICE(&m->tim_more[i]);
+         if (!sysbus_realize(sbd, errp)) {
+             return;
+@@ -3098,10 +3263,43 @@ static void z63_stm32_init(Z63Stm32 *m, Object *owner, const char *image,
+         m->dbg_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_stm32_debug, m);
+         z63_stm32_debug(m);
+     }
++    /* The SCB lives in the CPU cluster's container, not in the MCU's own
++     * region, so find the real region behind 0xE000ED0C and put a four-byte
++     * window in front of it (see z63_stm32_aircr_write). */
++    {
++        MemoryRegion *parent = m->mem.container;
++        MemoryRegionSection sec;
++
++        if (!parent) {
++            error_report("Z63_STM32: MCU memory has no container; the AIRCR "
++                         "window is not installed");
++        } else {
++            sec = memory_region_find(parent, Z63_SCB_AIRCR_ADDR, 4);
++            if (!sec.mr || sec.size < 4) {
++                error_report("Z63_STM32: no SCB region at 0x%08" HWADDR_PRIx
++                             "; the AIRCR window is not installed",
++                             Z63_SCB_AIRCR_ADDR);
++            } else {
++                m->scb_mr = sec.mr;
++                m->scb_off = sec.offset_within_region;
++                m->mcu_reset_bh = qemu_bh_new(z63_stm32_mcu_reset_bh, m);
++                memory_region_init_io(&m->aircr_mr, owner,
++                                      &z63_stm32_aircr_ops, m,
++                                      "z63-mcu-aircr", 4);
++                memory_region_add_subregion_overlap(parent, Z63_SCB_AIRCR_ADDR,
++                                                    &m->aircr_mr, 10);
++                error_report("Z63_STM32: SYSRESETREQ is MCU-local: 4-byte "
++                             "window at 0x%08" HWADDR_PRIx " over %s",
++                             Z63_SCB_AIRCR_ADDR,
++                             memory_region_name(sec.mr));
++            }
++        }
++    }
+     armv7m_load_kernel(m->armv7m.cpu, image, Z63_STM32_FLASH_BASE,
+                        Z63_STM32_FLASH_SIZE);
+-    error_report("Z63_STM32: STM32F469-class MCU running '%s' (fixed 180 MHz, "
+-                 "ready bits follow enables; see nikon-z63-stm32.h)", image);
++    error_report("Z63_STM32: STM32F469-class MCU running '%s' (fixed %llu MHz, "
++                 "ready bits follow enables; see nikon-z63-stm32.h)", image,
++                 (unsigned long long)(sysclk_hz / 1000000ULL));
+ }
+ 
+ #endif /* HW_ARM_NIKON_Z63_STM32_H */
+diff --git a/hw/arm/nikon-z63-z9lab.c b/hw/arm/nikon-z63-z9lab.c
+index 167409c..359fc01 100644
+--- a/hw/arm/nikon-z63-z9lab.c
++++ b/hw/arm/nikon-z63-z9lab.c
+@@ -22689,11 +22689,9 @@ static void z63_z9lab_150c_frame_end(Z63Z9Boundary *b)
+     uint32_t live = s->engine150c_active & ~s->engine150c_stop_requested;
+     uint32_t bits = ((live & 2) ? 0x20000000 : 0) |
+                     ((live & 0x10000) ? 0x40000000 : 0);
+-    bool combined = s->raw_pipeline_model && s->engine1543_active[0] &&
+-                    s->engine151_active[1] && s->engine1518[2].config[0x30 / 4];
+ 
+     bits &= s->engine_150c_init[0x20c / 4] & ~s->raw_primary_pending;
+-    if (!b->frame_end || combined || !bits) {
++    if (!b->frame_end || !bits) {
+         return;
+     }
+     s->raw_primary_pending |= bits;
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 4dbc574..2179453 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -826,6 +826,11 @@ typedef struct NikonZ63State {
+     unsigned n_wires;
+     bool wires_parsed;
+     struct Z63McuSpiLink *mcu_spi_link;   /* the bridges, when mcu-spi-peer= */
++    uint32_t mcu_f1r3_keepalive_s;  /* mcu-f1r3-keepalive=, 0 = off */
++    QEMUTimer *mcu_f1r3_timer;      /* the deadline for the synthetic 0x0A */
++    uint64_t mcu_f1r3_due_ns;       /* when a keepalive frame is next due */
++    uint64_t mcu_f1r3_frames;       /* frames fed so far */
++    uint64_t mcu_f1r3_skip;         /* attempts refused since the last feed */
+     Z63Stm32 real_mcu;           /* the MCU itself, when mcu_image is set */
+     bool real_mcu_built;
+     bool storage_caps_stub;      /* SD capability words, declared values */
+@@ -4053,6 +4058,7 @@ typedef struct Z63McuSpiLink {
+     uint8_t frame[2][256];
+     unsigned at;                    /* words of the current frame so far */
+     GHashTable *kinds;              /* (dir, family, route, kind) -> count */
++    bool f1r3_seen;                 /* the real 0x0A frame has been seen */
+ } Z63McuSpiLink;
+ 
+ /* One exchange's two words. `tx` is what the MCU puts on the wire and `rx`
+@@ -4062,6 +4068,9 @@ typedef struct Z63McuSpiXfer {
+     uint16_t tx, rx;
+ } Z63McuSpiXfer;
+ 
++/* mcu-f1r3-keepalive=: DECLARED, synthetic (see z63_mcu_f1r3_try). */
++static void z63_mcu_f1r3_try(NikonZ63State *s);
++
+ static uint16_t z63_mcu_spi_shift(void *opaque, unsigned inst, uint16_t out)
+ {
+     Z63McuSpiXfer *x = opaque;
+@@ -4088,6 +4097,13 @@ static void z63_mcu_link_frame(Z63McuSpiLink *l, unsigned dir)
+     if (!f[0]) {
+         return;
+     }
++    /* Remember the firmware's own family 1 route 3 kind 0x0A frame: the
++     * declared keepalive below starts only after it, because a synthetic
++     * frame that lands first takes the MCU's only RX window away from the
++     * boot exchange (measured: out/smoke60e never got past it). */
++    if (dir == 0 && f[0] == 0x01 && f[1] == 0x03 && f[8] == 0x0a) {
++        l->f1r3_seen = true;
++    }
+     for (unsigned i = 0; i < 0xff; i++) {
+         sum += f[i];
+     }
+@@ -4257,6 +4273,9 @@ static void z63_mcu_links_pump(void *opaque)
+             z63_mcu_link_pump(&s->mcu_spi_link[i]);
+         }
+     }
++    /* The MCU arms its SPI1 only around a transfer, so this is the moment a
++     * keepalive frame can go out; the timer only marks the deadline. */
++    z63_mcu_f1r3_try(s);
+ }
+ 
+ /* "1:0+4:1" -> SPI1 on serial 0, SPI4 on serial 1. Pairs are separated by
+@@ -4292,6 +4311,185 @@ static void z63_mcu_spi_peer_setup(NikonZ63State *s, const char *spec)
+     }
+ }
+ 
++/* ------------------------------------------------------------------ */
++/*
++ * mcu-f1r3-keepalive=<seconds>: DECLARED, synthetic. Feed the body MCU one
++ * family 1 route 3 kind 0x0A link frame every <seconds> while the SPI1
++ * bridge is up and the EXPEED has nothing of its own waiting to go out.
++ *
++ * Why: the A53 firmware builds and sends this frame from exactly one site
++ * (0x40CE0F5C -> send API 0x40C8FF78) and only once per boot. The MCU
++ * arms an eight-second (0x0A tick) countdown when that exchange completes
++ * and resets the SoC through AIRCR.SYSRESETREQ when the countdown expires,
++ * which is the guest-reset this project has been chasing. This option puts
++ * the same frame on the same wire periodically, from the model side, so
++ * the countdown is re-armed; nothing on the A53 side is modified.
++ *
++ * The frame is the one the A53's own link layer builds (frame buffer
++ * 0x0A02FB1050: 8-byte header copied from the message descriptor, body
++ * from +8, [0xfc] count, [0xfd] index, [0xff] = ~sum of [0..0xfe]). Its
++ * bytes are the ones the frame log shows for the real frame ("family 1
++ * route 3 kind 10 len 8 ... 0a 00 00 00 01 0a 0a 01"); the header bytes
++ * [4..7] never appear in that log and are declared zero.
++ *
++ * When matters as much as what: the MCU enables its own SPI1 only around a
++ * transfer, and its RX DMA stream is only armed while it is waiting for a
++ * frame. A tick on a fixed phase therefore usually lands on a switched-off
++ * part (measured: 60 s with keepalive=5 produced no frame at all). So the
++ * timer only moves a deadline, and the attempt happens on the link's own
++ * kick path, where the MCU has just armed a *fresh* RX window. Feeding also
++ * waits until the firmware's own 0x0A has gone out: a synthetic frame that
++ * lands first takes the MCU's only RX window away from the boot exchange and
++ * the guest never reaches the UI (measured, out/smoke60e). Every fed frame
++ * prints one [SYNTH] line, and synthetic frames never enter the
++ * Z63_MCU_FRAME accounting.
++ */
++#define Z63_F1R3_FRAME_BYTES 256
++#define Z63_F1R3_FRAME_WORDS 128
++
++static void z63_mcu_f1r3_build(uint8_t *f)
++{
++    static const uint8_t body[8] = { 0x0a, 0x00, 0x00, 0x00,
++                                     0x01, 0x0a, 0x0a, 0x01 };
++    unsigned sum = 0;
++
++    memset(f, 0, Z63_F1R3_FRAME_BYTES);
++    f[0] = 0x01;                        /* family 1 */
++    f[1] = 0x03;                        /* route 3 */
++    f[2] = sizeof(body);                /* body length, little endian */
++    memcpy(f + 8, body, sizeof(body));  /* the body starts at +8 */
++    f[0xfc] = 1;                        /* count */
++    f[0xfd] = 1;                        /* index */
++    for (unsigned i = 0; i < 0xff; i++) {
++        sum += f[i];
++    }
++    f[0xff] = (uint8_t)~sum;
++}
++
++/* Put one frame into the MCU's SPI1 receive stream. The board's own bridge
++ * delivers received words the same way (z63_mcu_link_pump -> dma_rx), so
++ * this is the model's existing reception path, not a new one: 256 bytes,
++ * 8-bit items, low byte first (SPI1 is LSBFIRST and its DMA stream is sized
++ * for 256 byte-items). The serial instance is deliberately not used: the
++ * firmware switches it off once its boot exchange is done (measured: serial
++ * active=0 for every attempt after ~20 s while SPI1 sat armed for a frame),
++ * so going through it would never move a word. Returns how many words the
++ * MCU took.
++ */
++static unsigned z63_mcu_f1r3_feed(Z63McuSpiLink *l, const uint8_t *f)
++{
++    uint32_t par = z63_stm32_spi_base[l->spi_inst] + 0x0c;      /* DR */
++    unsigned taken = 0;
++
++    for (unsigned i = 0; i < Z63_F1R3_FRAME_WORDS; i++) {
++        uint16_t w = f[2 * i] | f[2 * i + 1] << 8;
++        unsigned items = z63_stm32_dma_item_bytes(l->mcu, par, false);
++
++        if (!items) {
++            break;
++        }
++        if (items == 1) {
++            z63_stm32_dma_rx(l->mcu, par, w & 0xff);
++            z63_stm32_dma_rx(l->mcu, par, w >> 8);
++        } else {
++            z63_stm32_dma_rx(l->mcu, par, w);
++        }
++        taken++;
++    }
++    return taken;
++}
++
++static void z63_mcu_f1r3_skip(NikonZ63State *s, Z63McuSpiLink *l, unsigned why)
++{
++    uint32_t par = z63_stm32_spi_base[l->spi_inst] + 0x0c;
++
++    s->mcu_f1r3_skip++;
++    if (s->mcu_f1r3_skip % 6) {
++        return;
++    }
++    error_report("[SYNTH] mcu-f1r3-keepalive: %" PRIu64 " attempts without a "
++                 "feed (last why=%u: 3=EXPEED busy, 4=no fresh MCU RX "
++                 "window); SPI1 SPE=%d, serial active=%d, EXPEED queued=%u, "
++                 "MCU RX item width=%u, items left=%u",
++                 s->mcu_f1r3_skip, why,
++                 !!(l->mcu->spi[l->spi_inst].r[0] & 0x40),
++                 l->sio->pio[l->sio_inst].active,
++                 l->sio->pio[l->sio_inst].tx_queued,
++                 z63_stm32_dma_item_bytes(l->mcu, par, false),
++                 z63_stm32_dma_left(l->mcu, par, false));
++}
++
++/* One attempt. The deadline (mcu_f1r3_due_ns) only moves when a frame is
++ * actually fed, so a refused attempt is retried by the next kick instead of
++ * waiting out another whole interval. */
++static void z63_mcu_f1r3_try(NikonZ63State *s)
++{
++    Z63McuSpiLink *l = s->mcu_spi_link ? &s->mcu_spi_link[0] : NULL;
++    uint32_t par, left;
++    unsigned width;
++
++    if (!s->mcu_f1r3_keepalive_s || !l || !l->sio || l->pumping) {
++        return;
++    }
++    if (!l->f1r3_seen) {
++        return;                     /* the firmware's own exchange comes first */
++    }
++    if (!s->mcu_f1r3_due_ns) {
++        s->mcu_f1r3_due_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                             (uint64_t)s->mcu_f1r3_keepalive_s *
++                             (NANOSECONDS_PER_SECOND / 2);
++        return;
++    }
++    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->mcu_f1r3_due_ns) {
++        return;
++    }
++    par = z63_stm32_spi_base[l->spi_inst] + 0x0c;
++    width = z63_stm32_dma_item_bytes(l->mcu, par, false);
++    left = z63_stm32_dma_left(l->mcu, par, false);
++    if (l->sio->pio[l->sio_inst].tx_queued) {
++        z63_mcu_f1r3_skip(s, l, 3);
++        return;
++    }
++    if (!width || left != Z63_F1R3_FRAME_BYTES / width) {
++        z63_mcu_f1r3_skip(s, l, 4);
++        return;
++    }
++    {
++        uint8_t f[Z63_F1R3_FRAME_BYTES];
++        unsigned taken;
++
++        z63_mcu_f1r3_build(f);
++        taken = z63_mcu_f1r3_feed(l, f);
++        s->mcu_f1r3_frames++;
++        s->mcu_f1r3_skip = 0;
++        s->mcu_f1r3_due_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                             (uint64_t)s->mcu_f1r3_keepalive_s *
++                             (NANOSECONDS_PER_SECOND / 2);
++        error_report("[SYNTH] mcu-f1r3-keepalive #%" PRIu64 ": fed family 1 "
++                     "route 3 kind 0x0A frame, %u/%u words taken (SPI1 SPE=%d, "
++                     "t=%.3f s, every %u s); DECLARED, device_model=synthetic",
++                     s->mcu_f1r3_frames, taken, Z63_F1R3_FRAME_WORDS,
++                     !!(l->mcu->spi[l->spi_inst].r[0] & 0x40),
++                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9,
++                     s->mcu_f1r3_keepalive_s);
++    }
++}
++
++/* The timer is only the deadline keeper: it never moves the deadline itself,
++ * it just makes sure a due frame is attempted even if the link is quiet. */
++static void z63_mcu_f1r3_keepalive_tick(void *opaque)
++{
++    NikonZ63State *s = opaque;
++
++    if (!s->mcu_f1r3_keepalive_s) {
++        return;
++    }
++    z63_mcu_f1r3_try(s);
++    timer_mod(s->mcu_f1r3_timer,
++              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++              (NANOSECONDS_PER_SECOND / 4));
++}
++
+ static void z63_init(MachineState *machine)
+ {
+     NikonZ63State *s = (NikonZ63State *)machine;
+@@ -4798,6 +4996,21 @@ static void z63_init(MachineState *machine)
+             s->mcu_spi_link = g_new0(struct Z63McuSpiLink, Z63_STM32_SPI_N);
+             z63_mcu_spi_peer_setup(s, s->mcu_spi_peer);
+         }
++        if (s->mcu_f1r3_keepalive_s && s->mcu_spi_link) {
++            s->mcu_f1r3_timer =
++                timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                             z63_mcu_f1r3_keepalive_tick, s);
++            s->mcu_f1r3_due_ns = 0;   /* set once the real 0x0A has gone out */
++            timer_mod(s->mcu_f1r3_timer,
++                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                      (uint64_t)s->mcu_f1r3_keepalive_s *
++                      NANOSECONDS_PER_SECOND);
++            error_report("Z63_MCU_F1R3: mcu-f1r3-keepalive=%u s (DECLARED, "
++                         "device_model=synthetic): the model feeds a family 1 "
++                         "route 3 kind 0x0A frame on SPI1 every %u s, at the "
++                         "first moment the MCU is waiting for one",
++                         s->mcu_f1r3_keepalive_s, s->mcu_f1r3_keepalive_s);
++        }
+         /* The wires' other half: an MCU output pin changing level is an
+          * edge into the EXPEED's EXT_INT block, which is what wakes that
+          * side's tasks (z63_wires_pin_out). A wire that only moved the
+@@ -5201,6 +5414,7 @@ static void z63_machine_instance_init(Object *obj)
+     s->mcu_wires = g_strdup("B12=a3:2+E3=a3:3+D12=a4:3+G6=a4:7"
+                             "+F4=a3:12+D7=a3:7");
+     s->mcu_spi_peer = g_strdup("1:0+4:1");    /* see Z63McuSpiLink */
++    s->mcu_f1r3_keepalive_s = 0;                /* mcu-f1r3-keepalive= */
+     /* The battery's data line idles high (a pulled-up single-wire bus).
+      * The MCU's fuel-gauge task (sub_80266A0, event 0x2000 -> sub_80258E8)
+      * polls PD13 (pin descriptor at 0x2001A878) every ~10 ms and talks to
+@@ -5841,6 +6055,31 @@ static void z63_prop_set_mcu_image(Object *obj, const char *value, Error **errp)
+     s->mcu_image = g_strdup(value);
+ }
+ 
++static void z63_prop_get_f1r3_keepalive(Object *obj, Visitor *v,
++                                        const char *name, void *opaque,
++                                        Error **errp)
++{
++    uint32_t value = NIKON_Z63(obj)->mcu_f1r3_keepalive_s;
++
++    visit_type_uint32(v, name, &value, errp);
++}
++
++static void z63_prop_set_f1r3_keepalive(Object *obj, Visitor *v,
++                                        const char *name, void *opaque,
++                                        Error **errp)
++{
++    uint32_t value;
++
++    if (!visit_type_uint32(v, name, &value, errp)) {
++        return;
++    }
++    if (value > 60) {
++        error_setg(errp, "mcu-f1r3-keepalive: %u is not in 0..60 s", value);
++        return;
++    }
++    NIKON_Z63(obj)->mcu_f1r3_keepalive_s = value;
++}
++
+ static char *z63_prop_get_mcu_spi_peer(Object *obj, Error **errp)
+ {
+     NikonZ63State *s = NIKON_Z63(obj);
+@@ -6245,6 +6484,18 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
+         "both firmwares' frame checks agree with; every frame both ways is "
+         "logged. Empty bridges nothing. See nikon-z63-stm32.h and "
+         "nikon-z63-sio.h.");
++    object_class_property_add(oc, "mcu-f1r3-keepalive", "uint32",
++                              z63_prop_get_f1r3_keepalive,
++                              z63_prop_set_f1r3_keepalive, NULL, NULL);
++    object_class_property_set_description(oc, "mcu-f1r3-keepalive",
++        "Feed the body MCU a synthetic family 1 route 3 kind 0x0A link frame "
++        "every N seconds, at the first moment the MCU is waiting for a fresh "
++        "RX frame; default 0 (off). DECLARED and synthetic: the A53 sends "
++        "that frame once per boot, and the MCU's ~8.3 s countdown then "
++        "expires and resets the SoC. Its bytes are the ones the frame log "
++        "shows for the real frame; header bytes [4..7] are declared zero. "
++        "Every fed frame logs one [SYNTH] line and stays out of the "
++        "Z63_MCU_FRAME accounting. See Z63McuSpiLink above.");
+     object_class_property_add_str(oc, "mcu-pins", z63_prop_get_mcu_pins,
+                                   z63_prop_set_mcu_pins);
+     object_class_property_set_description(oc, "mcu-pins",
+diff --git a/hw/timer/stm32f2xx_timer.c b/hw/timer/stm32f2xx_timer.c
+index cd3f8dd..813029b 100644
+--- a/hw/timer/stm32f2xx_timer.c
++++ b/hw/timer/stm32f2xx_timer.c
+@@ -179,6 +179,32 @@ static void stm32f2xx_timer_cc_sync(STM32F2XXTimerState *s, int64_t now)
+     }
+ }
+ 
++#define Z63_TIM10_DEFAULT_CC_MIN_NS 1000000
++
++static int64_t stm32f2xx_timer_cc_min_ns(STM32F2XXTimerState *s)
++{
++    static int64_t global_min_ns = -1;
++    static int64_t tim10_min_ns = -1;
++
++    if (global_min_ns < 0) {
++        const char *env = getenv("Z63_TIM_CC_MIN_NS");
++        long long v = env && *env ? strtoll(env, NULL, 0) : 0;
++        global_min_ns = v >= STM32F2XX_CC_MIN_NS ? (int64_t)v
++                                                 : STM32F2XX_CC_MIN_NS;
++    }
++    if (tim10_min_ns < 0) {
++        const char *env = getenv("Z63_TIM10_CC_MIN_NS");
++        long long v = env && *env ? strtoll(env, NULL, 0) : 0;
++        tim10_min_ns = v >= STM32F2XX_CC_MIN_NS ? (int64_t)v
++                                                : Z63_TIM10_DEFAULT_CC_MIN_NS;
++    }
++    g_autofree char *path = object_get_canonical_path(OBJECT(s));
++    if (path && g_str_has_suffix(path, "/z63-mcu-tim10")) {
++        return tim10_min_ns;
++    }
++    return global_min_ns;
++}
++
+ static void stm32f2xx_timer_set_cc_alarm(STM32F2XXTimerState *s)
+ {
+     int64_t now_t;
+@@ -198,8 +224,9 @@ static void stm32f2xx_timer_set_cc_alarm(STM32F2XXTimerState *s)
+     }
+     if (best) {
+         int64_t at = stm32f2xx_ticks_to_ns(s, now_t + best);
++        int64_t min_ns = stm32f2xx_timer_cc_min_ns(s);
+ 
+-        if (at - s->cc_seen_ns < STM32F2XX_CC_MIN_NS) {
++        if (at - s->cc_seen_ns < min_ns) {
+             if (!s->cc_min_named) {
+                 g_autofree char *path = object_get_canonical_path(OBJECT(s));
+ 
+@@ -207,13 +234,13 @@ static void stm32f2xx_timer_set_cc_alarm(STM32F2XXTimerState *s)
+                 warn_report("%s: compare match due in %" PRId64 " ns "
+                             "(ARR %u PSC %u CCR %u/%u/%u/%u DIER 0x%x CCMR "
+                             "0x%x/0x%x, %" PRIu64 " Hz); interrupts held to "
+-                            "one per %d ns from here on",
++                            "one per %" PRId64 " ns from here on",
+                             path, at - s->cc_seen_ns, s->tim_arr, s->tim_psc,
+                             s->tim_ccr1, s->tim_ccr2, s->tim_ccr3, s->tim_ccr4,
+                             s->tim_dier, s->tim_ccmr1, s->tim_ccmr2,
+-                            s->freq_hz, STM32F2XX_CC_MIN_NS);
++                            s->freq_hz, min_ns);
+             }
+-            at = s->cc_seen_ns + STM32F2XX_CC_MIN_NS;
++            at = s->cc_seen_ns + min_ns;
+         }
+         timer_mod(s->cc_timer, at);
+     }
+-- 
+2.43.0
+
