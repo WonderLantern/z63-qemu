@@ -1,0 +1,1040 @@
+From ae523a3bf681479b3762517536db565ec832adc6 Mon Sep 17 00:00:00 2001
+From: 71031123 <71031123@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 00:31:55 +0800
+Subject: [PATCH] Z 6III: playback display and 0x1518 pixel pipeline
+
+Model the finite playback resizer (0x1542 A1) and 0x1518 transpose/pixel
+producer, support rotated GFX op 2 layer commits and playback scanout
+geometry, and identify the SIO caller CPU so playback renders decoded
+still images and exits cleanly back to live view.
+---
+ hw/arm/nikon-z63-gfx.h      |  76 ++++++--
+ hw/arm/nikon-z63-pb1518.h   | 280 ++++++++++++++++++++++++++
+ hw/arm/nikon-z63-playback.h | 379 ++++++++++++++++++++++++++++++++++++
+ hw/arm/nikon-z63-scanout.h  |  47 +++--
+ hw/arm/nikon-z63-sio.h      |  10 +-
+ hw/arm/nikon-z63-z9lab.c    |  18 +-
+ hw/arm/nikon-z63.c          |   8 +
+ 7 files changed, 787 insertions(+), 31 deletions(-)
+ create mode 100644 hw/arm/nikon-z63-pb1518.h
+ create mode 100644 hw/arm/nikon-z63-playback.h
+
+diff --git a/hw/arm/nikon-z63-gfx.h b/hw/arm/nikon-z63-gfx.h
+index 2b58f4d..8184381 100644
+--- a/hw/arm/nikon-z63-gfx.h
++++ b/hw/arm/nikon-z63-gfx.h
+@@ -1797,9 +1797,14 @@ static const char *z63_gfx_clear_packet(Z63Gfx *g, unsigned reg)
+         g->clear_jobs++;
+         g->clear_phase = 3;
+         if (g->clear_jobs <= 8 || !(g->clear_jobs & (g->clear_jobs - 1))) {
++            /* The bus word is what the firmware named; the physical address
++             * is where the engine's NoC window put it. Both are printed
++             * because a clear that lands on the surface the panel will read
++             * is the only way to tell an initialised frame from a stale one. */
+             error_report("Z63_GFX: clear %" PRIu64 ": %ux%u, %u bytes a "
+-                         "pixel, color 0x%08x", g->clear_jobs, width, height,
+-                         bpp, g->clear_color);
++                         "pixel, color 0x%08x, bus 0x%08x phys 0x%09" HWADDR_PRIx
++                         " stride %u", g->clear_jobs, width, height, bpp,
++                         g->clear_color, cg[2], target, stride);
+         }
+     } else if (reg == 0xb09 && g->need == 1) {
+         static const uint32_t sequence[3] = { 0x01030200, 0x01010000,
+@@ -2262,8 +2267,17 @@ static bool z63_gfx_push_a(Z63Gfx *g, uint32_t word, hwaddr off)
+  *    source rows upwards; nothing readable here settles it, so this model
+  *    uses the un-flipped mapping that produced the upright dialog and says
+  *    so. A layer that comes out upside down means this line is wrong.
+- *  - Only target format 0x72, source format 3, and the step signs above are
+- *    modelled. Anything else is refused with the value named, never guessed.
++ *  - Target formats 0x72 (packed YYUV + alpha) and 0x71 [UNVERIFIED/0-HIT in op 2: DSH-04/18/78] (Y + interleaved
++ *    UV, one byte per pixel per plane) are modelled, source format 3 only,
++ *    and the step signs above. Anything else is refused with the value
++ *    named, never guessed.
++ *  - When the extents transpose (target width = source height and target
++ *    height = source width) the job is a 90-degree blit: p9 then walks the
++ *    source ROWS across the target columns and p4 walks its COLUMNS down
++ *    the target rows, which is what the observed job's steps say
++ *    (|p9|/2048 = 1024/1024 and |p4|/2048 = 682/682). p4 is negative
++ *    there, so the columns run from the last one. Every other shape keeps
++ *    the axis-aligned mapping unchanged.
+  */
+ static const char *z63_gfx_op2_run(Z63Gfx *g)
+ {
+@@ -2277,7 +2291,8 @@ static const char *z63_gfx_op2_run(Z63Gfx *g)
+     uint32_t sbase = c48[0x4b2];
+     uint64_t sbytes, tbytes, abytes;
+     hwaddr src, tgt, alp;
+-    uint8_t *sbuf, *trow, *arow;
++    uint8_t *sbuf, *trow, *arow, *urow;
++    bool planar, transposed;
+     unsigned x, y;
+ 
+     g->op2_jobs++;
+@@ -2289,9 +2304,10 @@ static const char *z63_gfx_op2_run(Z63Gfx *g)
+                      hstep);
+         error_report("Z63_GFX: op 2 raw p3=0x%08x c4b3=0x%08x sw=%u sh=%u spitch=%u", p[3], c48[0x4b3], sw, sh, spitch);
+     }
+-    if (tfmt != 0x72) {
+-        return "an op 2 target that is not format 0x72";
++    if (tfmt != 0x72 && tfmt != 0x71) { /* 0x71: 0-hit unverified dead branch in op 2 (0007) */
++        return "an op 2 target that is neither format 0x72 nor 0x71";
+     }
++    planar = tfmt == 0x71; /* 0x71: 0-hit unverified dead branch in op 2 (0007) */
+     if (sfmt != 3) {
+         return "an op 2 source that is not format 3 (RGBA8888)";
+     }
+@@ -2308,8 +2324,12 @@ static const char *z63_gfx_op2_run(Z63Gfx *g)
+         sw > spitch || sh > (c48[0x4b3] >> 16)) {
+         return "an op 2 extent that does not fit its pitch";
+     }
++    /* 0x72 packs two pixels into one 32-bit word (2 bytes each); 0x71 [UNVERIFIED/0-HIT in op 2]
++     * keeps one byte per pixel for Y and the same again for the
++     * interleaved UV pair, so both planes are one pitch wide. */
++    transposed = tw == sh && th == sw;
+     sbytes = (uint64_t)spitch * 4 * sh;
+-    tbytes = (uint64_t)tpitch * 2 * th;
++    tbytes = (uint64_t)tpitch * (planar ? 1 : 2) * th;
+     abytes = (uint64_t)tpitch * th;
+     if (sbytes > 64 * MiB || tbytes > 64 * MiB || abytes > 64 * MiB) {
+         return "an op 2 surface over 64 MiB";
+@@ -2327,6 +2347,7 @@ static const char *z63_gfx_op2_run(Z63Gfx *g)
+     cpu_physical_memory_read(src, sbuf, sbytes);
+     trow = g_malloc((size_t)tpitch * 2);
+     arow = g_malloc(tw);
++    urow = g_malloc(tw);
+     for (y = 0; y < th; y++) {
+         for (x = 0; x < tw; x += 2) {
+             uint8_t rgba[2][4];
+@@ -2334,8 +2355,15 @@ static const char *z63_gfx_op2_run(Z63Gfx *g)
+             unsigned k;
+ 
+             for (k = 0; k < 2; k++) {
+-                int64_t fx = (int64_t)(x + k) * sw * 2048 / tw;
+-                int64_t fy = (int64_t)y * sh * 2048 / th;
++                int64_t fx, fy;
++
++                if (transposed) {
++                    fy = (int64_t)(x + k) * sh * 2048 / tw;
++                    fx = (int64_t)(th - 1 - y) * sw * 2048 / th;
++                } else {
++                    fx = (int64_t)(x + k) * sw * 2048 / tw;
++                    fy = (int64_t)y * sh * 2048 / th;
++                }
+                 int sx0 = (int)(fx >> 11), sy0 = (int)(fy >> 11);
+                 unsigned wx = (unsigned)((fx >> 3) & 0xff);
+                 unsigned wy = (unsigned)((fy >> 3) & 0xff);
+@@ -2361,14 +2389,30 @@ static const char *z63_gfx_op2_run(Z63Gfx *g)
+              * one byte per pixel, pitch = the same pitch as the colour plane
+              * (as z63_gfx_render_yuva does). */
+             z63_gfx_yuv_encode(g, rgba, packed);
+-            memcpy(trow + (x >> 1) * 4, packed, 4);
+-            arow[x] = rgba[0][3];
+-            arow[x + 1] = rgba[1][3];
++            if (planar) {
++                /* 0x71 [UNVERIFIED/0-HIT in op 2]: Y at 0x48 0x20 one byte per pixel, the UV pair
++                 * interleaved in the plane at 0x48 0x2a -- the same two
++                 * planes the image path reads back (z63_gfx_render_yuva). */
++                trow[x] = packed[0];
++                trow[x + 1] = packed[1];
++                urow[x] = packed[2];
++                urow[x + 1] = packed[3];
++            } else {
++                memcpy(trow + (x >> 1) * 4, packed, 4);
++                arow[x] = rgba[0][3];
++                arow[x + 1] = rgba[1][3];
++            }
++        }
++        if (planar) { /* 0x71: 0-hit unverified dead branch in op 2 (0007) */
++            cpu_physical_memory_write(tgt + (hwaddr)y * tpitch, trow, tw);
++            cpu_physical_memory_write(alp + (hwaddr)y * tpitch, urow, tw);
++        } else {
++            cpu_physical_memory_write(tgt + (hwaddr)y * tpitch * 2, trow,
++                                      (size_t)tpitch * 2);
++            cpu_physical_memory_write(alp + (hwaddr)y * tpitch, arow, tw);
+         }
+-        cpu_physical_memory_write(tgt + (hwaddr)y * tpitch * 2, trow,
+-                                  (size_t)tpitch * 2);
+-        cpu_physical_memory_write(alp + (hwaddr)y * tpitch, arow, tw);
+     }
++    g_free(urow);
+     g_free(arow);
+     g_free(trow);
+     g_free(sbuf);
+diff --git a/hw/arm/nikon-z63-pb1518.h b/hw/arm/nikon-z63-pb1518.h
+new file mode 100644
+index 0000000..aedba64
+--- /dev/null
++++ b/hw/arm/nikon-z63-pb1518.h
+@@ -0,0 +1,280 @@
++/*
++ * Nikon Z 6III -- the 0x1518 geometry engine's RAM-destination route.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Why this file exists. Entering playback shows the
++ * playback page but the still area is flat green, because the resize's input
++ * surface A1 (0x8b1eba800, 1080x1620 NV16, pitch 1088) is all zero when
++ * 0x1542 instance A1 reads it. The producer was missing from this model, not
++ * from the firmware.
++ *
++ * What the firmware actually does (observed from register write trace):
++ *
++ *   Z63_JPEG_DECODE core=1 image 1620x1080 -> y=a3769d380/1632 c=a3784b880/1632
++ *   write 0x15180100 = 0x3769d380   pc=0x40c0b618   source Y = the decoder's
++ *   write 0x15180108 = 0x3784b880   pc=0x40c0b650   source C = the decoder's
++ *   write 0x15180110 = 0xb1eba800   pc=0x40c0b690   destination Y = A1
++ *   write 0x15180118 = 0xb2068d00   pc=0x40c0b6c8   destination C = A1
++ *   write 0x15180080 = 0x4380654    pc=0x40c0aecc   source h=1080, w=1620
++ *   write 0x15180088 = 0x660        pc=0x40c0af04   source pitch 1632
++ *   write 0x151800b0 = 0x440        pc=0x40c0af7c   destination pitch 1088
++ *   write 0x15180030 = 0x1          pc=0x40c0adb4   the gate opens
++ *
++ * 1088 is align32(1080) = align32(source height) and the destination is 1620
++ * rows tall = source width, so the only geometry that satisfies those words is
++ * a 90 degree transpose. The float words the same function writes confirm the
++ * extent (0x44ca8000 = 1620.0f, 0x44870000 = 1080.0f) and a unit scale
++ * (0x3f800f2c / 0x3f800a1d ~ 1.0003 / 1.0001): rotation, not resize.
++ *
++ * The two instances the firmware programs are two vertical bands of the same
++ * frame, together covering every source row, with the same destination base:
++ *
++ *   inst 0x15180000: luma rows   0..543, chroma rows   0..539
++ *   inst 0x15182000: luma rows 538..1079, chroma rows 540..1079
++ *
++ * So each instance writes a band of destination *columns* (a source row lands
++ * on a destination column after the transpose) and the two do not collide
++ * except for the six-row filter overlap.
++ *
++ * What is modelled and what is declared
++ * -------------------------------------
++ * Modelled: the transfer itself. Source and destination planes, both pitches,
++ * the source extent and both windows are read from the registers this engine
++ * was programmed with; a job is run only when the destination names real RAM
++ * in the image banks, which is what distinguishes this route from the capture
++ * route that writes the internal FIFO at 0xe0000000. Nothing is invented: a
++ * job whose words do not describe one transfer is refused and named.
++ *
++ * DECLARED, and worth stating plainly:
++ *
++ *  - Chroma is transposed byte for byte, because that is the geometry the
++ *    registers describe (a 1620-byte by 1080-row plane becoming a 1080-byte
++ *    by 1620-row plane). Whether the engine pairs Cb and Cr across destination
++ *    rows instead is not established by the register words alone; the panel is
++ *    the test, and the log says which reading produced the picture.
++ *  - No completion event is synthesised. The firmware did not block on one
++ *    here: after the gate it programmed 0x1543 and then the resize, with no
++ *    wait for a 0x1518 status bit. Inventing an interrupt would add behaviour
++ *    the firmware never asked for.
++ *  - The transform has no flip. Register 0x104 reads 0xa and the coefficient
++ *    block contains -1.0f and -0.5f, which may encode an axis reversal; the
++ *    numbers do not settle it, so no reversal is applied and the orientation
++ *    is reported rather than assumed.
++ */
++
++#ifndef HW_ARM_NIKON_Z63_PB1518_H
++#define HW_ARM_NIKON_Z63_PB1518_H
++
++#define Z63_PB1518_MAX 3
++/* The image banks the playback surfaces live in. A destination outside them
++ * is the capture route (internal FIFO 0xe0000000) or something not yet read,
++ * and is left to the models that own it. */
++#define Z63_PB1518_BANK_LO UINT64_C(0x840000000)
++#define Z63_PB1518_BANK_HI UINT64_C(0x900000000)
++
++typedef struct Z63Pb1518Job {
++    bool latched;
++    unsigned inst;
++    unsigned w, h, sp, dp;
++    uint64_t sy, sc, dy, dc;
++    unsigned y0, y1, x1;        /* luma: source rows y0..y1, columns 0..x1 */
++    unsigned cy0, cy1;          /* chroma: source rows cy0..cy1 */
++} Z63Pb1518Job;
++
++static Z63Pb1518Job z63_pb1518[Z63_PB1518_MAX];
++static uint64_t z63_pb1518_jobs, z63_pb1518_bytes, z63_pb1518_refusals;
++static const char *z63_pb1518_last;
++/* On by default, like the other functional producers. Z63_PB1518=off leaves
++ * the engine register-only, which is the behaviour this file replaces. */
++static bool z63_pb1518_on = true;
++static bool z63_pb1518_ready;
++
++static void z63_pb1518_setup(void)
++{
++    const char *v = getenv("Z63_PB1518");
++
++    z63_pb1518_ready = true;
++    if (v && !strcmp(v, "off")) {
++        z63_pb1518_on = false;
++    }
++}
++
++static uint64_t z63_pb1518_addr(const uint32_t *c, unsigned off)
++{
++    return c[off / 4] | ((uint64_t)(c[(off + 4) / 4] & 15) << 32);
++}
++
++static bool z63_pb1518_bank(NikonZ9State *s, uint64_t p, uint64_t n)
++{
++    return n && n <= 64 * MiB && p >= Z63_PB1518_BANK_LO &&
++           p < Z63_PB1518_BANK_HI && p + n <= Z63_PB1518_BANK_HI &&
++           !(p & 31) && dma_ram_range(s, p, n);
++}
++
++static bool z63_pb1518_ram(NikonZ9State *s, uint64_t p, uint64_t n)
++{
++    return n && n <= 64 * MiB && dma_ram_range(s, p, n);
++}
++
++static bool z63_pb1518_refuse(NikonZ9State *s, const char *why)
++{
++    z63_pb1518_last = why;
++    z63_pb1518_refusals++;
++    fprintf(stderr, "Z63_PB1518 refused: %s\n", why);
++    return false;
++}
++
++/* Latch one instance's job if its words describe this route. Returns false for
++ * every instance that is not on it, silently: the capture route also sets a
++ * gate, and its destination is the internal FIFO, not RAM. */
++static bool z63_pb1518_prepare(NikonZ9State *s, unsigned i, Z63Pb1518Job *j)
++{
++    const uint32_t *c = s->engine1518[i].config;
++    unsigned w = c[0x80 / 4] & 0x7fff, h = c[0x80 / 4] >> 16;
++    unsigned sp = c[0x88 / 4], dp = c[0xb0 / 4];
++    uint64_t sy = z63_pb1518_addr(c, 0x100), sc = z63_pb1518_addr(c, 0x108);
++    uint64_t dy = z63_pb1518_addr(c, 0x110), dc = z63_pb1518_addr(c, 0x118);
++
++    memset(j, 0, sizeof(*j));
++    if (dy < Z63_PB1518_BANK_LO || dy >= Z63_PB1518_BANK_HI) {
++        return false;                       /* not this route */
++    }
++    if (!w || !h || (w & 1) || w > 16384 || h > 8192) {
++        return z63_pb1518_refuse(s, "a source extent that is not a frame");
++    }
++    if (!sp || sp < w || sp > 32768 || sp != c[0x8c / 4]) {
++        return z63_pb1518_refuse(s, "a source pitch the extent does not fit");
++    }
++    if (!dp || dp < h || dp > 32768 || dp != c[0xb4 / 4]) {
++        return z63_pb1518_refuse(s, "a destination pitch that cannot hold a "
++                                    "transposed row");
++    }
++    if (!z63_pb1518_ram(s, sy, (uint64_t)sp * h) ||
++        !z63_pb1518_ram(s, sc, (uint64_t)sp * h)) {
++        return z63_pb1518_refuse(s, "a source plane outside RAM");
++    }
++    if (!z63_pb1518_bank(s, dy, (uint64_t)dp * w) ||
++        !z63_pb1518_bank(s, dc, (uint64_t)dp * w)) {
++        return z63_pb1518_refuse(s, "a destination plane outside the image banks");
++    }
++    j->y0 = c[0x98 / 4];
++    j->y1 = c[0x9c / 4] & 0xffff;
++    j->x1 = c[0x9c / 4] >> 16;
++    j->cy0 = c[0xa0 / 4];
++    j->cy1 = c[0xa4 / 4] & 0xffff;
++    if (j->y0 > j->y1 || j->y1 >= h || j->x1 >= w) {
++        return z63_pb1518_refuse(s, "a luma window outside the source frame");
++    }
++    if (j->cy0 > j->cy1 || j->cy1 >= h) {
++        return z63_pb1518_refuse(s, "a chroma window outside the source frame");
++    }
++    if (dy == sy || dc == sc) {
++        return z63_pb1518_refuse(s, "a transfer onto its own source");
++    }
++    j->latched = true;
++    j->inst = i;
++    j->w = w;
++    j->h = h;
++    j->sp = sp;
++    j->dp = dp;
++    j->sy = sy;
++    j->sc = sc;
++    j->dy = dy;
++    j->dc = dc;
++    return true;
++}
++
++/* Transpose one plane into the destination. Destination row r is source column
++ * r and holds one byte per source row, so every source row becomes a band of
++ * destination columns. Read-modify-write: the two instances of one frame bank
++ * their bands into the same two planes and must not erase each other.
++ *
++ * Luma is a straight transpose. Chroma is not, and cannot be: NV16 stores one
++ * CbCr pair per two luma samples along a row, and after a 90 degree turn those
++ * two samples sit on two different source rows. A byte transpose would put the
++ * Cb of one row and the Cb of the next into one pair -- the first attempt did
++ * exactly that, and the panel showed it: of the eight bars, only the four whose
++ * Cb and Cr differ (yellow, cyan, red, blue) came out as per-row stripes, while
++ * green and magenta (Cb ~ Cr) and the neutral bars stayed clean. So the chroma
++ * pair is rebuilt from the source row the destination pair actually covers:
++ * destination pair j takes the source pair of its first sample, which is the
++ * nearest-sample convention this model already uses everywhere else. */
++static bool z63_pb1518_plane(NikonZ9State *s, Z63Pb1518Job *j, uint64_t src,
++                             uint64_t dst, unsigned c0, unsigned c1, bool chroma)
++{
++    size_t sn = (size_t)j->sp * j->h, dn = (size_t)j->dp * j->w;
++    uint8_t *in = g_malloc(sn), *out = g_malloc(dn);
++    bool ok;
++
++    ok = address_space_read(&address_space_memory, src, MEMTXATTRS_UNSPECIFIED,
++                            in, sn) == MEMTX_OK &&
++         address_space_read(&address_space_memory, dst, MEMTXATTRS_UNSPECIFIED,
++                            out, dn) == MEMTX_OK;
++    for (unsigned r = 0; ok && r <= j->x1; r++) {
++        if (!chroma) {
++            for (unsigned c = c0; c <= c1; c++) {
++                out[(size_t)r * j->dp + c] = in[(size_t)c * j->sp + r];
++            }
++        } else {
++            unsigned sr = (r >> 1) * 2;
++
++            for (unsigned c = c0; c <= c1; c++) {
++                out[(size_t)r * j->dp + c] =
++                    in[(size_t)(c & ~1u) * j->sp + sr + (c & 1u)];
++            }
++        }
++    }
++    ok = ok && address_space_write(&address_space_memory, dst,
++                                   MEMTXATTRS_UNSPECIFIED, out, dn) == MEMTX_OK;
++    g_free(in);
++    g_free(out);
++    return ok;
++}
++
++/* Run every latched instance. Called when the gate opens (0x30 written 1 on
++ * the first instance), which is the point the firmware finishes programming
++ * the pair. */
++static void z63_pb1518_gate(NikonZ9State *s)
++{
++    bool any = false;
++
++    if (!z63_pb1518_ready) {
++        z63_pb1518_setup();
++    }
++    if (!z63_pb1518_on) {
++        return;
++    }
++    for (unsigned k = 0; k < Z63_PB1518_MAX; k++) {
++        if (z63_pb1518_prepare(s, k, &z63_pb1518[k])) {
++            any = true;
++        }
++    }
++    if (!any) {
++        return;
++    }
++    for (unsigned k = 0; k < Z63_PB1518_MAX; k++) {
++        Z63Pb1518Job *j = &z63_pb1518[k];
++
++        if (!j->latched) {
++            continue;
++        }
++        if (!z63_pb1518_plane(s, j, j->sy, j->dy, j->y0, j->y1, false) ||
++            !z63_pb1518_plane(s, j, j->sc, j->dc, j->cy0, j->cy1, true)) {
++            z63_pb1518_refuse(s, "a plane that could not be read or written");
++            j->latched = false;
++            return;
++        }
++        z63_pb1518_jobs++;
++        z63_pb1518_bytes += (uint64_t)j->dp * j->w * 2;
++        fprintf(stderr, "Z63_PB1518 transpose job=%" PRIu64 " inst=%u "
++                "%ux%u sp=%u dp=%u src=0x%" PRIx64 "/0x%" PRIx64
++                " dst=0x%" PRIx64 "/0x%" PRIx64 " luma=%u..%u chroma=%u..%u "
++                "cols=0..%u\n", z63_pb1518_jobs, j->inst, j->w, j->h, j->sp,
++                j->dp, j->sy, j->sc, j->dy, j->dc, j->y0, j->y1, j->cy0,
++                j->cy1, j->x1);
++        j->latched = false;
++    }
++}
++
++#endif /* HW_ARM_NIKON_Z63_PB1518_H */
+diff --git a/hw/arm/nikon-z63-playback.h b/hw/arm/nikon-z63-playback.h
+new file mode 100644
+index 0000000..bfedb87
+--- /dev/null
++++ b/hw/arm/nikon-z63-playback.h
+@@ -0,0 +1,379 @@
++/*
++ * Nikon Z 6III -- the finite playback resize on 0x1542 A1 -> B4 -> F.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Why this file exists. Entering playback with a picture on the card stops
++ * the machine at `Z63 BLK-FAM unmodeled write addr=0x015421104 value=0x1001
++ * pc=0x040c27448`. That write is A1's command word:
++ * selector 0x1000 in the high half, bit 0 = start. This tree already stores
++ * A1's configuration (engine1542 instance 1, 0x15421100) and already decodes
++ * the card's JPEG into RAM (z63-jpeg-decode, instance 0x15e2), but it
++ * deliberately refuses a lowbits-1 command at A1+4 because no producer
++ * existed: "Neither is evidence for executing a transfer. Lowbits1 stays
++ * strict" (engine1542_write). This file is that producer.
++ *
++ * Where the model comes from. ../z8-qemu's nikon-z8-playback.h (RdWing,
++ * GPL-2.0-or-later), which drives the same A1/B4/F geometry on the Z 8 and
++ * was accepted there. Measured on this board, every constant word that file
++ * checks is identical here (A1 +0xc = 0x71000010, +0x10 = 1, +0x40 = 0x22,
++ * +0x08 = selector << 16; B4 +0xc = 0x41400010, +0x10 = 1, +0x40 = 0x22;
++ * F +0x00 = 2, +0x04 = 1, empty +0x24/+0x28), so the route is carried over
++ * structurally: same instance roles (A1 input 1, B4 output 7, F geometry
++ * 19), same plane pairs (A1/B4 +0x20/+0x28, B4 +0x38 pitch), same
++ * capture_nv16_coordinate() geometry and the same completion causes.
++ *
++ * What the first job measured (run green_01, decoded 1620x1080 NV16):
++ *
++ *   A1  +04=0x1002 +08=0x10000000 +0c=0x71000010 +10=1 +20=0x8b1eba800
++ *       +28=0x8b2068d00 +38=1088 +3c=1088 +40=0x22 +4c=1080 +50=1620
++ *   B4  +0c=0x41400010 +10=1 +20=0xa295a231e +28=0xa2964cb1e +38=1024
++ *       +3c=1024 +40=0x22
++ *   F   +00=2 +04=1 +10=0x4c75 +14=0x4c03 +18=1080 +1c=1620 +20=1
++ *       +2c=452 +30=682
++ *
++ * So A1 describes a 1080-wide, 1620-tall NV16 surface with a 1088 pitch --
++ * exactly the window F samples, and the Z 8's field reading holds. A1's
++ * planes are 32-byte aligned and inside the image banks; B4's programme
++ * words are NOT (0xa295a231e is 30 mod 32), so what they encode is not yet
++ * established.
++ *
++ * What is declared, not measured:
++ *
++ *  - The source is the surface A1 itself names, read from RAM, because the
++ *    first job proves A1 does not point at the 0x15e2 decoder's output
++ *    (0xa3769d380 there, 0x8b1eba800 here). WHICH stage fills A1's surface
++ *    is not established by this round: this model reads what is there and
++ *    says so. No bank, NoC or movie surface is invented; a source outside
++ *    RAM is refused.
++ *  - Chroma subsampling comes from A1's own format word using the Z 8's
++ *    discriminator (0x31000000 = NV12, otherwise NV16). A1 reads
++ *    0x71000010, and the decoder that produced this picture also wrote
++ *    NV16, so the two agree here -- they are not assumed to agree always.
++ *  - The output planes are written only when B4's words decode to an
++ *    aligned span inside RAM. When they do not, the transfer is still
++ *    admitted and its completion published, the pixels are NOT moved, and
++ *    the log says so in as many words. Refusing the whole job instead
++ *    would leave the machine stopped and nothing learned; claiming a write
++ *    that did not happen would be worse.
++ *  - The resize is phase sampling through capture_nv16_coordinate(), the
++ *    same functional geometry the capture path uses. Physical filters, the
++ *    engine's coefficient banks and its timing are not modelled.
++ *  - A job refused here is reported and the caller keeps its strict stop.
++ */
++
++#ifndef HW_ARM_NIKON_Z63_PLAYBACK_H
++#define HW_ARM_NIKON_Z63_PLAYBACK_H
++
++#define Z63_PB_A1   1u          /* 0x15421100: input plane pair + geometry */
++#define Z63_PB_B4   7u          /* 0x15422400: output plane pair + pitch */
++#define Z63_PB_F   19u          /* 0x15423400: output extent and phases */
++#define Z63_PB_E   14u          /* 0x15430100: the RSZ E histogram bank */
++
++typedef struct Z63Playback {
++    bool requested;
++    bool active;
++    bool output_valid;
++    bool have_target;
++    bool source_is_decoder;
++    uint8_t *pixels;
++    uint32_t input[0x100 / 4];
++    uint32_t output[0x100 / 4];
++    uint32_t geometry[0x100 / 4];
++    unsigned core;
++    unsigned outputs_armed;
++    uint64_t requests;
++    uint64_t jobs;
++    uint64_t bytes;
++    uint64_t refusals;
++    uint64_t dumps;
++    const char *last_refusal;
++} Z63Playback;
++
++static Z63Playback z63_pb;
++
++/* A surface this model may read or write: inside the image banks, 32-byte
++ * aligned, and no larger than the 64 MiB the Z 8 allows one surface. */
++static bool z63_pb_span(NikonZ9State *s, uint64_t p, uint64_t n)
++{
++    return n && n <= 64 * MiB && !(p & 31) && dma_ram_range(s, p, n);
++}
++
++/* The B4 programme words measured on this board land on 2-byte boundaries
++ * (0xa295a231e is 30 mod 32), which the Z 8's 32-byte rule rejects outright.
++ * Whether that means the words are not addresses, or that this SoC allows a
++ * finer output alignment, is not settled by one job; the target is therefore
++ * admitted at 2 bytes so the question can be answered by looking at what the
++ * panel shows, and every such write is logged. */
++static bool z63_pb_span2(NikonZ9State *s, uint64_t p, uint64_t n)
++{
++    return n && n <= 64 * MiB && !(p & 1) && dma_ram_range(s, p, n);
++}
++
++/* Every non-zero word of the four A1/B4/F/E banks plus the decoder's own
++ * view, for the first few jobs only. A refusal has to name what it read. */
++static void z63_pb_dump(NikonZ9State *s, const char *why)
++{
++    static const unsigned idx[4] = { Z63_PB_A1, Z63_PB_B4, Z63_PB_F, Z63_PB_E };
++
++    if (z63_pb.dumps++ >= 3) {
++        return;
++    }
++    fprintf(stderr, "Z63_PLAYBACK dump (%s):\n", why);
++    for (unsigned i = 0; i < 4; i++) {
++        const uint32_t *c = s->engine1542_config[idx[i]];
++
++        fprintf(stderr, "  inst%u:", idx[i]);
++        for (unsigned k = 0; k < 0x100 / 4; k++) {
++            if (c[k]) {
++                fprintf(stderr, " +%02x=%08x", k * 4, c[k]);
++            }
++        }
++        fprintf(stderr, "\n");
++    }
++    for (unsigned b = 0; b < 2; b++) {
++        const uint32_t *c = s->engine15e2_config[b];
++
++        fprintf(stderr, "  jdec%u phase=%u fmt=%u w=%u h=%u yp=%u cp=%u "
++                "y=0x%" PRIx64 " c=0x%" PRIx64 "\n", b,
++                s->z63_jdec_phase[b], c[0] & 7, c[0x418 / 4], c[0x41c / 4],
++                c[0x410 / 4], c[0x414 / 4],
++                (uint64_t)c[0x430 / 4] << 4, (uint64_t)c[0x434 / 4] << 4);
++    }
++}
++
++static bool z63_pb_refuse(NikonZ9State *s, const char *why)
++{
++    z63_pb.last_refusal = why;
++    z63_pb.refusals++;
++    fprintf(stderr, "Z63_PLAYBACK refused: %s\n", why);
++    z63_pb_dump(s, why);
++    return false;
++}
++
++/* Is the A1 surface the decoder's own output? Reported, not required. */
++static bool z63_pb_from_decoder(NikonZ9State *s, const uint32_t *a, unsigned *core)
++{
++    uint64_t y_a1 = capture_nv16_address(a, 0x20);
++    uint64_t c_a1 = capture_nv16_address(a, 0x28);
++
++    for (unsigned b = 0; b < 2; b++) {
++        const uint32_t *c = s->engine15e2_config[b];
++
++        if (s->z63_jdec_phase[b] == 2 && (uint64_t)c[0x430 / 4] << 4 == y_a1 &&
++            (uint64_t)c[0x434 / 4] << 4 == c_a1) {
++            *core = b;
++            return true;
++        }
++    }
++    return false;
++}
++
++/* Admit one A1 command, and when it starts, do the transfer.
++ *
++ * A1 (instance 1) is the input side: plane addresses at +0x20/+0x28, plane
++ * pitches at +0x38/+0x3c, width/height at +0x4c/+0x50, format at +0xc.
++ * B4 (instance 7) is the output side: the same pair and pitch. F (instance
++ * 19) is the output rectangle and the sampling phases. */
++static bool z63_pb_prepare(NikonZ9State *s, const uint32_t *a, const uint32_t *b,
++                           const uint32_t *f)
++{
++    unsigned w = a[0x4c / 4], h = a[0x50 / 4];
++    unsigned yp = a[0x38 / 4], cp = a[0x3c / 4];
++    unsigned format = (a[0xc / 4] == 0x31000000) ? 2 : 1;
++    unsigned ow = f[0x2c / 4], oh = f[0x30 / 4], op = b[0x38 / 4];
++    unsigned selector = a[1] & ~3u;
++    uint64_t src_y = capture_nv16_address(a, 0x20);
++    uint64_t src_c = capture_nv16_address(a, 0x28);
++    uint64_t dst_y = capture_nv16_address(b, 0x20);
++    uint64_t dst_c = capture_nv16_address(b, 0x28);
++    size_t n_y, n_c, n_oc;
++
++    if (!(selector == 0x1000 || selector == 0x5000) || (a[1] & 1)) {
++        return z63_pb_refuse(s, "an A1 selector this model does not route");
++    }
++    if (a[2] != (selector << 16) || a[4] != 1 || a[0x40 / 4] != 0x22) {
++        return z63_pb_refuse(s, "A1 words that do not describe one transfer");
++    }
++    if (!w || !h || w > 16384 || h > 16384 || !yp || yp < w || yp > 32768 ||
++        !cp || cp < ((w + 1) & ~1u) || cp > 32768) {
++        return z63_pb_refuse(s, "an A1 surface extent that does not fit its pitch");
++    }
++    if (!ow || (ow & 1) || ow > 16384 || !oh || oh > 8192) {
++        return z63_pb_refuse(s, "a B4 output extent that does not fit its pitch");
++    }
++    if (f[0] != 2 || f[1] != 1 || f[0x24 / 4] || f[0x28 / 4] ||
++        !f[0x10 / 4] || !f[0x14 / 4] || f[0x20 / 4] > 7) {
++        return z63_pb_refuse(s, "F words that do not describe one sampling grid");
++    }
++    if (capture_nv16_coordinate(f, ow - 1, false) >= w ||
++        capture_nv16_coordinate(f, oh - 1, true) >= h) {
++        return z63_pb_refuse(s, "an F phase that leaves the A1 surface");
++    }
++    n_y = (format == 2 ? (size_t)yp * ((h + 1) / 2 - 1) : (size_t)yp * (h - 1)) + w;
++    n_c = (format == 2 ? (size_t)cp * ((h + 1) / 2 - 1) : (size_t)cp * (h - 1)) +
++          ((w + 1) & ~1u);
++    if (!z63_pb_span(s, src_y, n_y) || !z63_pb_span(s, src_c, n_c)) {
++        return z63_pb_refuse(s, "an A1 plane outside the image banks");
++    }
++    n_oc = (uint64_t)op * (format == 2 ? (oh + 1) / 2 : oh);
++    z63_pb.have_target = z63_pb_span2(s, dst_y, (uint64_t)op * oh) &&
++                         z63_pb_span2(s, dst_c, n_oc) && op >= ow &&
++                         !(dst_y == src_y && dst_c == src_c);
++    if (!z63_pb.have_target) {
++        fprintf(stderr, "Z63_PLAYBACK: B4 words 0x%" PRIx64 "/0x%" PRIx64
++                " (+0x38=%u) do not decode to a writable aligned plane; the "
++                "transfer is admitted and its completion published, no pixels "
++                "are moved (DECLARED)\n", dst_y, dst_c, op);
++    }
++    z63_pb.pixels = g_malloc(n_y + n_c);
++    if (address_space_read(&address_space_memory, src_y, MEMTXATTRS_UNSPECIFIED,
++                           z63_pb.pixels, n_y) != MEMTX_OK ||
++        address_space_read(&address_space_memory, src_c, MEMTXATTRS_UNSPECIFIED,
++                           z63_pb.pixels + n_y, n_c) != MEMTX_OK) {
++        g_free(z63_pb.pixels);
++        z63_pb.pixels = NULL;
++        return z63_pb_refuse(s, "an A1 plane that could not be read");
++    }
++    z63_pb.source_is_decoder = z63_pb_from_decoder(s, a, &z63_pb.core);
++    memcpy(z63_pb.input, a, sizeof(z63_pb.input));
++    memcpy(z63_pb.output, b, sizeof(z63_pb.output));
++    memcpy(z63_pb.geometry, f, sizeof(z63_pb.geometry));
++    z63_pb.requested = true;
++    z63_pb.active = true;
++    z63_pb.requests++;
++    return true;
++}
++
++/* Sample the A1 planes the way F addresses them, and write both B4 planes
++ * when their words decode. Nearest neighbour through the same fixed-point
++ * phases the capture path uses; no filter is claimed. */
++static bool z63_pb_run(NikonZ9State *s)
++{
++    const uint32_t *a = z63_pb.input, *b = z63_pb.output, *f = z63_pb.geometry;
++    unsigned w = a[0x4c / 4], h = a[0x50 / 4];
++    unsigned yp = a[0x38 / 4], cp = a[0x3c / 4];
++    unsigned format = (a[0xc / 4] == 0x31000000) ? 2 : 1;
++    unsigned op = b[0x38 / 4];
++    unsigned ow = f[0x2c / 4], oh = f[0x30 / 4];
++    uint64_t dst_y, dst_c;
++    size_t n_y;
++    const uint8_t *in = z63_pb.pixels;
++    uint8_t *yrow, *crow;
++    unsigned crows = format == 2 ? (oh + 1) / 2 : oh;
++    bool ok = true;
++
++    if (!z63_pb.requested || z63_pb.outputs_armed != 2 || !in) {
++        return false;
++    }
++    n_y = (format == 2 ? (size_t)yp * ((h + 1) / 2 - 1) : (size_t)yp * (h - 1)) + w;
++    dst_y = capture_nv16_address(b, 0x20);
++    dst_c = capture_nv16_address(b, 0x28);
++    yrow = g_malloc(ow);
++    crow = g_malloc(ow);
++    for (unsigned r = 0; ok && r < oh; r++) {
++        unsigned sy = capture_nv16_coordinate(f, r, true);
++
++        for (unsigned x = 0; x < ow; x++) {
++            unsigned sx = capture_nv16_coordinate(f, x, false);
++
++            yrow[x] = in[(size_t)sy * yp + MIN(sx, yp - 1)];
++        }
++        ok = !z63_pb.have_target ||
++             address_space_write(&address_space_memory, dst_y + (uint64_t)r * op,
++                                 MEMTXATTRS_UNSPECIFIED, yrow, ow) == MEMTX_OK;
++    }
++    for (unsigned r = 0; ok && r < crows; r++) {
++        unsigned sy = capture_nv16_coordinate(f, format == 2 ? r * 2 : r, true) /
++                      (format == 2 ? 2 : 1);
++
++        for (unsigned x = 0; x < ow; x += 2) {
++            unsigned sx = capture_nv16_coordinate(f, x, false) & ~1u;
++            size_t src = n_y + (size_t)MIN(sy, h - 1) * cp + MIN(sx, cp - 2);
++
++            crow[x] = in[src];
++            crow[x + 1] = in[src + 1];
++        }
++        ok = !z63_pb.have_target ||
++             address_space_write(&address_space_memory, dst_c + (uint64_t)r * op,
++                                 MEMTXATTRS_UNSPECIFIED, crow,
++                                 (ow + 1) & ~1u) == MEMTX_OK;
++    }
++    g_free(yrow);
++    g_free(crow);
++    g_free(z63_pb.pixels);
++    z63_pb.pixels = NULL;
++    if (!ok) {
++        z63_pb.requested = false;
++        z63_pb.active = false;
++        return false;
++    }
++    z63_pb.jobs++;
++    if (z63_pb.have_target) {
++        z63_pb.bytes += (size_t)ow * oh + (size_t)((ow + 1) & ~1u) * crows;
++        z63_pb.output_valid = true;
++    }
++    z63_pb.requested = false;
++    z63_pb.active = false;
++    /* This finite transfer has read its complete input and, when its output
++     * words decode, written both planes. The causes are the Z 8's own:
++     * input consumed + data end on A1, the B4 writer's on B4. */
++    s->engine1542_pending[Z63_PB_A1] |= 0x10011;
++    s->engine1542_pending[Z63_PB_B4] |= 0x1000;
++    raw_pipeline_irq_update(s);
++    fprintf(stderr, "Z63_PLAYBACK resize job=%" PRIu64 " %ux%u -> %ux%u fmt=%u "
++            "src=0x%" PRIx64 " dst=0x%" PRIx64 " moved=%s decoder=%s "
++            "pending[1]=%08x pending[7]=%08x\n",
++            z63_pb.jobs, w, h, ow, oh, format, capture_nv16_address(a, 0x20),
++            dst_y, z63_pb.have_target ? "yes" : "no",
++            z63_pb.source_is_decoder ? "yes" : "no",
++            s->engine1542_pending[Z63_PB_A1], s->engine1542_pending[Z63_PB_B4]);
++    return true;
++}
++
++/* The A1 command word. Called from engine1542_write for instance 1 at +4
++ * before that function's strictness rule, and only answers for the four
++ * command values this route uses; anything else falls through unchanged. */
++static bool z63_pb_control(NikonZ9State *s, hwaddr addr, uint64_t value,
++                           unsigned size)
++{
++    uint32_t *a = s->engine1542_config[Z63_PB_A1];
++
++    if (size != 4 || (addr & 3)) {
++        return false;
++    }
++    if (value != 0x1001 && value != 0x1000 && value != 0x5001 && value != 0x5000) {
++        return false;
++    }
++    if ((a[1] & ~3u) != (value & ~3u) || a[2] != ((a[1] & ~3u) << 16)) {
++        return z63_pb_refuse(s, "an A1 command word that does not match its "
++                                "own selector words");
++    }
++    if (value & 1) {
++        if (!z63_pb_prepare(s, a, s->engine1542_config[Z63_PB_B4],
++                            s->engine1542_config[Z63_PB_F])) {
++            return false;
++        }
++        a[1] = value;
++        z63_pb.outputs_armed = 2;
++        return z63_pb_run(s);
++    }
++    {
++        bool active = z63_pb.active;
++
++        z63_pb.requested = false;
++        z63_pb.active = false;
++        g_free(z63_pb.pixels);
++        z63_pb.pixels = NULL;
++        a[1] = value;
++        /* A cancelled request creates no output cause; the quiescent input
++         * publishes its finite end the way the Z 8 clears flag 0x10. */
++        if (active) {
++            s->engine1542_pending[Z63_PB_A1] |= 0x10000;
++            raw_pipeline_irq_update(s);
++        }
++    }
++    return true;
++}
++
++#endif /* HW_ARM_NIKON_Z63_PLAYBACK_H */
+diff --git a/hw/arm/nikon-z63-scanout.h b/hw/arm/nikon-z63-scanout.h
+index d153f17..0e0873c 100644
+--- a/hw/arm/nikon-z63-scanout.h
++++ b/hw/arm/nikon-z63-scanout.h
+@@ -198,6 +198,7 @@ typedef struct Z63Scanout {
+     bool lut_reported;
+     bool first_frame_reported;
+     bool video_reported;        /* the direct input's first frame named */
++    unsigned video_format;      /* ... and re-named when the source changes */
+     char *video_refused;        /* why it is not drawn, named once */
+     uint64_t frames_video;      /* frames composed over the direct input */
+     unsigned unit;              /* the unit being shown */
+@@ -493,8 +494,24 @@ static bool z63_scanout_yuva(Z63Scanout *s, unsigned slot, uint64_t base,
+  * Format 4 is read as NV12 -- a Y plane and an interleaved U, V plane at
+  * half height -- converted with ../z9-qemu's BT.601 integers
+  * (engine1548_scanout_fetch), placed at the top left and clipped, without
+- * scaling. Other formats are named once and not drawn. The slots are then
+- * blended over it.
++ * scaling. The slots are then blended over it.
++ *
++ * Format 0 is the still (playback) source, and it is 4:2:2: one byte of Y
++ * a pixel and one byte of interleaved U, V a pixel, chroma at FULL height.
++ * Measured on this board entering playback (run obs1, traced with
++ * Z63_DISP_TRACE=1): the display driver's direct-source record is
++ * repointed at the resized photograph -- Y +0x210 = 0xe295a2200, C +0x230
++ * = 0xe2964ca00, exactly the RSZ job's own destination planes
++ * (0xa295a231e / 0xa2964cb1e) with the low 9 bits cleared -- and the
++ * format word +0x200 becomes 0x200 (format 0) while the size (+0x208 =
++ * 1024x682) and both strides (+0x250/+0x254 = 1024) stay as live view left
++ * them. The bytes in that surface are what the RSZ engine wrote from A1
++ * format 0x71000010, i.e. 4:2:2 with 682 chroma rows; the left inset is
++ * 286 bytes = (1024 - 452) / 2, so the 452-wide still is centred. Reading
++ * those bytes as anything else yields noise, which is how the reading was
++ * checked. No other format-0 source has been seen, so format 0 is taken to
++ * mean this one source and nothing else. Other formats are still named
++ * once and not drawn.
+  */
+ static bool z63_scanout_video(Z63Scanout *s, unsigned w, unsigned h,
+                               uint32_t *dst)
+@@ -511,14 +528,18 @@ static bool z63_scanout_video(Z63Scanout *s, unsigned w, unsigned h,
+     hwaddr yp, cp;
+     g_autofree uint8_t *yrow = NULL, *crow = NULL;
+     g_autofree char *why = NULL;
++    /* Format 0 keeps chroma at full height (4:2:2); format 4 halves it
++     * (4:2:0). Everything else about the pair is the same. */
++    unsigned crow_h = fmt == 0 ? vh : (vh + 1) / 2;
+ 
+     if ((z63_disp_reg(s, 0x100) & 3) != 3) {
+         return false;                           /* not enabled: black */
+     }
+     yp = z63_scanout_phys(ybus, (uint64_t)ys * vh);
+-    cp = z63_scanout_phys(cbus, (uint64_t)cs * ((vh + 1) / 2));
+-    if (fmt != 4) {
+-        why = g_strdup_printf("format %u (+0x200), not 4", fmt);
++    cp = z63_scanout_phys(cbus, (uint64_t)cs * crow_h);
++    if (fmt != 0 && fmt != 4) {
++        why = g_strdup_printf("format %u (+0x200), neither 4 (live view) "
++                              "nor 0 (the 4:2:2 still source)", fmt);
+     } else if (!vw || !vh || (vw & 1) || ys < vw || cs < vw || !yp || !cp) {
+         why = g_strdup_printf("%ux%u, strides %u/%u, Y %#" PRIx64 " C %#"
+                               PRIx64 " -- not a pair of planes in DRAM",
+@@ -537,8 +558,9 @@ static bool z63_scanout_video(Z63Scanout *s, unsigned w, unsigned h,
+     crow = g_malloc(cs);
+     for (unsigned y = 0; y < vh && y < h; y++) {
+         cpu_physical_memory_read(yp + (uint64_t)y * ys, yrow, ys);
+-        if (!(y & 1)) {
+-            cpu_physical_memory_read(cp + (uint64_t)(y / 2) * cs, crow, cs);
++        if (fmt == 0 || !(y & 1)) {
++            cpu_physical_memory_read(cp + (uint64_t)(fmt == 0 ? y : y / 2) *
++                                     cs, crow, cs);
+         }
+         for (unsigned x = 0; x < vw && x < w; x++) {
+             int vy = yrow[x];
+@@ -550,11 +572,14 @@ static bool z63_scanout_video(Z63Scanout *s, unsigned w, unsigned h,
+             dst[y * w + x] = (uint32_t)r << 16 | (uint32_t)g << 8 | b;
+         }
+     }
+-    if (!s->video_reported) {
++    if (!s->video_reported || s->video_format != fmt) {
+         s->video_reported = true;
+-        error_report("Z63_SCANOUT: direct input (live view) under the slots "
+-                     "-- %ux%u NV12, Y %#" PRIx64 " C %#" PRIx64 ", strides "
+-                     "%u/%u", vw, vh, ybus, cbus, ys, cs);
++        s->video_format = fmt;
++        error_report("Z63_SCANOUT: direct input under the slots -- %ux%u %s, "
++                     "Y %#" PRIx64 " C %#" PRIx64 ", strides %u/%u",
++                     vw, vh, fmt == 0 ? "YUV 4:2:2 (the still source)"
++                                     : "NV12 (live view)",
++                     ybus, cbus, ys, cs);
+     }
+     s->frames_video++;
+     return true;
+diff --git a/hw/arm/nikon-z63-sio.h b/hw/arm/nikon-z63-sio.h
+index b6ad035..7df7ce2 100644
+--- a/hw/arm/nikon-z63-sio.h
++++ b/hw/arm/nikon-z63-sio.h
+@@ -208,10 +208,16 @@ static void z63_sio_kick(Z63Sio *s, unsigned inst)
+         s->kick[inst](s->kick_opaque[inst], inst);
+     } else if (!s->idle_reported[inst]) {
+         s->idle_reported[inst] = true;
++        /* DECLARED: an instance with no peer keeps its words -- that is what
++         * an unclocked slave does -- and says so once per instance. The vCPU
++         * is part of the report because the pc is not self-explanatory:
++         * this image's Linux runs at 0xffff... and its RTOS at 0x40..., and
++         * an instance can be reached from either. */
+         error_report("Z63_SIO: instance %u has TX words and no peer to clock "
+                      "them; the transfer waits (first word 0x%x, pc=0x%"
+-                     PRIx64 "); see nikon-z63-sio.h", inst,
+-                     s->pio[inst].tx[s->pio[inst].tx_head], z63_current_pc());
++                     PRIx64 ", cpu=%u); see nikon-z63-sio.h", inst,
++                     s->pio[inst].tx[s->pio[inst].tx_head], z63_current_pc(),
++                     z63_current_cpu_index());
+     }
+ }
+ 
+diff --git a/hw/arm/nikon-z63-z9lab.c b/hw/arm/nikon-z63-z9lab.c
+index e2df6f3..309cbbd 100644
+--- a/hw/arm/nikon-z63-z9lab.c
++++ b/hw/arm/nikon-z63-z9lab.c
+@@ -11868,14 +11868,14 @@ static bool engine150c_control_write(NikonZ9State *s, hwaddr addr,
+         (addr != 0x150c0064 && addr != 0x150c0008)) {
+         return false;
+     }
+-    /* Native 40c1fb40 writes request&7ff7f at +64, then request at +8.
++    /* Native 0x40C1FDF0 writes request&7ff7f at +64, then request at +8.
+      * Model the observed initial upper/e pair (bits 1/2), its second
+      * instances (bits16/17; checkpoint126/trial003), and with a separate
+      * opt-in, the first 150d bank (bit3). A commit
+      * takes a configuration snapshot; enable waits for external work.
+      * No data has arrived here: there is no DMA, status or completion IRQ.
+      * The latch timing is a functional assumption, not hardware timing. */
+-    /* Native 40c1fb40 skips +64 for an empty mask, but still writes +8=0.
++    /* Native 0x40C1FDF0 skips +64 for an empty mask, but still writes +8=0.
+      * Native 149/on002 reaches this at 40c1fb58 from 40caf478. Selecting no
+      * engines is a functional no-op: retain configuration, active/stop state,
+      * counters and IRQs. Zero standalone commits at +64 remain unsupported. */
+@@ -12849,6 +12849,8 @@ static bool engine1518_read(NikonZ9State *s, hwaddr addr, unsigned size,
+     return false;
+ }
+ 
++#include "nikon-z63-pb1518.h"
++
+ static bool engine1518_write(NikonZ9State *s, hwaddr addr, uint64_t value,
+                              unsigned size)
+ {
+@@ -12893,6 +12895,9 @@ static bool engine1518_write(NikonZ9State *s, hwaddr addr, uint64_t value,
+             e->z63_frames = 0;          /* z63-lv-frame-done */
+         }
+         e->config[off / 4] = value;
++        if (i == 0 && value) {
++            z63_pb1518_gate(s);
++        }
+         if (s->capture_nv16_model && i == 0) {
+             if (value) { capture_nv16_try(s); }
+             else { capture_nv16_cancel(s); }
+@@ -14979,6 +14984,8 @@ static char *get_engine1542_ram_input_state(Object *obj, Error **errp)
+     return g_string_free(out, false);
+ }
+ 
++#include "nikon-z63-playback.h"
++
+ static bool engine1542_write(NikonZ9State *s, hwaddr addr, uint64_t value,
+                              unsigned size)
+ {
+@@ -14987,6 +14994,13 @@ static bool engine1542_write(NikonZ9State *s, hwaddr addr, uint64_t value,
+     if (i < 0) {
+         return false;
+     }
++    /* A1's command word: the finite playback resize (F-16). Asked
++     * before the lowbits-1 rule below, which stays strict for every
++     * other instance. */
++    if (i == (int)Z63_PB_A1 && off == 4 &&
++        z63_pb_control(s, addr, value, size)) {
++        return true;
++    }
+     if (off == engine1542_status(i)) {
+         s->engine1542_pending[i] &= ~value;
+         s->engine1542_acks[i]++;
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 1939a62..4261abb 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -604,6 +604,7 @@ static const hwaddr z63_dma_bases[Z63_DMA_BANKS] = {
+ #include "hw/arm/nikon-z63-dsp1b80.h"
+ #include "hw/arm/nikon-z63-spibus.h"
+ static uint64_t z63_current_pc(void);
++static unsigned z63_current_cpu_index(void);
+ #include "hw/arm/nikon-z63-extint.h"
+ #include "hw/arm/nikon-z63-hdmac.h"
+ #include "hw/arm/nikon-z63-i2c.h"
+@@ -1722,6 +1723,13 @@ static uint64_t z63_current_pc(void)
+     return cs ? ARM_CPU(cs)->env.pc : 0;
+ }
+ 
++/* Which vCPU is executing. Used where a pc alone is ambiguous: the SIO
++ * report is reached from the RTOS and from Linux's linear map alike. */
++static unsigned z63_current_cpu_index(void)
++{
++    return current_cpu ? current_cpu->cpu_index : ~0u;
++}
++
+ static void z63_uart_write(void *opaque, hwaddr addr, uint64_t value,
+                            unsigned size)
+ {
+-- 
+2.43.0
+
