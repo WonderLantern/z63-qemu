@@ -1,0 +1,259 @@
+From 15d147c896e852ee607ef9bb93084c78a352c902 Mon Sep 17 00:00:00 2001
+From: 71031123 <71031123@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 00:31:55 +0800
+Subject: [PATCH] Z 6III: optionally save user SNOR on clean shutdown
+
+Track writable NOR erase/page-program changes and optionally write back
+the user SNOR region to a file configured via -machine snor-user-save=,
+fsyncing and reporting on clean exit. Persistence stays off by default.
+---
+ hw/arm/nikon-z63-nor.h |  11 +++
+ hw/arm/nikon-z63.c     | 161 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 172 insertions(+)
+
+diff --git a/hw/arm/nikon-z63-nor.h b/hw/arm/nikon-z63-nor.h
+index bd0ecd2..c7d6f3b 100644
+--- a/hw/arm/nikon-z63-nor.h
++++ b/hw/arm/nikon-z63-nor.h
+@@ -66,6 +66,10 @@ typedef struct Z63Nor {
+     uint32_t offset, length, received, erase_length;
+     uint8_t program[256];
+     uint64_t commands, erases, programs, logged;
++    /* Write-back of the writable media, for -machine snor-user-save=.
++     * NULL keeps the region in RAM only, as before. */
++    void (*save)(void *opaque, uint32_t offset, uint32_t length);
++    void *save_opaque;
+ } Z63Nor;
+ 
+ static bool z63_nor_config_offset(unsigned off)
+@@ -139,6 +143,10 @@ static void z63_nor_media_complete(void *opaque)
+         }
+         n->erases++;
+         z63_nor_log(n, "erased");
++        if (m && n->save) {
++            n->save(n->save_opaque, n->offset - n->media_offset,
++                    n->erase_length);
++        }
+         n->erase_length = 0;
+     } else if (n->program_active && n->received == n->length) {
+         m = z63_nor_media(n, n->offset, n->length, "program");
+@@ -151,6 +159,9 @@ static void z63_nor_media_complete(void *opaque)
+         if (n->programs == 1 || !(n->programs % 256)) {
+             z63_nor_log(n, "programmed");
+         }
++        if (m && n->save) {
++            n->save(n->save_opaque, n->offset - n->media_offset, n->length);
++        }
+         n->program_active = false;
+         n->regs[0x70 / 4] |= 0x20;
+     }
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 2179453..1939a62 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -812,6 +812,10 @@ typedef struct NikonZ63State {
+     uint8_t *snor_data;
+     Z63Nor nor;                  /* NOR controller, nikon-z63-nor.h */
+     char *snor_user_file;        /* display complex, 0x1548C000 */
++    char *snor_user_save;        /* -machine snor-user-save= */
++    int snor_save_fd;            /* the file above, -1 when unused */
++    uint64_t snor_save_ranges;   /* completed write-backs */
++    Notifier snor_save;          /* fsync + report at exit */
+     char *loader_file;           /* 0x40000000-0x40160000, the loader */
+     char *nand_file;             /* the NAND chip; erased without it */
+     bool image_in_dram;          /* place the image where the loader would */
+@@ -2769,6 +2773,120 @@ static void z63_snor_user_write(void *opaque, hwaddr addr, uint64_t value,
+                    Z63_SNOR_USER_BASE + addr, size, value);
+ }
+ 
++/* ------------------------------------------------------------------ */
++/* SNOR_USER write-back (-machine snor-user-save=)                     */
++/*                                                                     */
++/* The region is RAM to the firmware: snor-user= loads a body, the      */
++/* controller's erase and page-program paths mutate it in place, and    */
++/* nothing ever leaves the process. That runs the menus but cannot      */
++/* answer "does a setting survive a power cycle", because a second boot */
++/* is handed the same file again.                                      */
++/*                                                                     */
++/* With snor-user-save= the board keeps a file in step with the image   */
++/* instead: it writes the file out in full once, from whatever the run  */
++/* started with, and every completed erase or page program then writes  */
++/* back exactly the bytes it changed -- pwrite, the way nikon-z63-nand  */
++/* writes its chip back. Unset, nothing is opened and nothing is        */
++/* written; the model behaves exactly as before.                        */
++/* ------------------------------------------------------------------ */
++
++static bool z63_snor_user_pwrite(int fd, const uint8_t *buf, uint32_t length,
++                                 off_t off)
++{
++    uint32_t done = 0;
++
++    while (done < length) {
++        ssize_t n = pwrite(fd, buf + done, length - done, off + done);
++
++        if (n <= 0) {
++            return false;
++        }
++        done += n;
++    }
++    return true;
++}
++
++static void z63_snor_user_save_range(void *opaque, uint32_t offset,
++                                     uint32_t length)
++{
++    NikonZ63State *s = opaque;
++
++    if (!s->snor_data || offset + (uint64_t)length > Z63_SNOR_USER_SIZE) {
++        return;
++    }
++    if (!z63_snor_user_pwrite(s->snor_save_fd, s->snor_data + offset, length,
++                              offset)) {
++        error_report("Z63_SNOR_SAVE: write-back of +0x%x (%u bytes) failed: %s",
++                     offset, length, strerror(errno));
++        return;
++    }
++    s->snor_save_ranges++;
++}
++
++/* Flush and say what happened; a run that wrote nothing says that too. */
++static void z63_snor_user_save_exit(Notifier *notifier, void *unused)
++{
++    NikonZ63State *s = container_of(notifier, NikonZ63State, snor_save);
++
++    if (s->snor_save_fd < 0) {
++        return;
++    }
++    if (fsync(s->snor_save_fd) < 0) {
++        error_report("Z63_SNOR_SAVE: fsync of '%s' failed: %s",
++                     s->snor_user_save, strerror(errno));
++    }
++    close(s->snor_save_fd);
++    s->snor_save_fd = -1;
++    error_report("Z63_SNOR_SAVE: '%s': 0x%x bytes, %" PRIu64 " range(s) "
++                 "written back (controller erases %" PRIu64 ", programs "
++                 "%" PRIu64 ")", s->snor_user_save, Z63_SNOR_USER_SIZE,
++                 s->snor_save_ranges, s->nor.erases, s->nor.programs);
++}
++
++/* Materialise the file from the image this run starts with, so it is a
++ * complete SNOR_USER body whether or not the firmware ever writes. */
++static void z63_snor_user_save_open(NikonZ63State *s)
++{
++    static const uint8_t zeros[4096] = { 0 };
++    int fd = qemu_open_old(s->snor_user_save, O_RDWR | O_CREAT | O_BINARY,
++                           0644);
++
++    if (fd < 0) {
++        error_report("Z63_SNOR_SAVE: cannot open '%s': %s",
++                     s->snor_user_save, strerror(errno));
++        exit(1);
++    }
++    if (ftruncate(fd, Z63_SNOR_USER_SIZE) < 0) {
++        error_report("Z63_SNOR_SAVE: cannot size '%s' to 0x%x: %s",
++                     s->snor_user_save, Z63_SNOR_USER_SIZE, strerror(errno));
++        exit(1);
++    }
++    if (s->snor_data) {
++        if (!z63_snor_user_pwrite(fd, s->snor_data, Z63_SNOR_USER_SIZE, 0)) {
++            error_report("Z63_SNOR_SAVE: cannot initialise '%s': %s",
++                         s->snor_user_save, strerror(errno));
++            exit(1);
++        }
++    } else {
++        for (uint32_t off = 0; off < Z63_SNOR_USER_SIZE; off += sizeof(zeros)) {
++            uint32_t chunk = MIN(sizeof(zeros),
++                                 (uint32_t)Z63_SNOR_USER_SIZE - off);
++
++            if (!z63_snor_user_pwrite(fd, zeros, chunk, off)) {
++                error_report("Z63_SNOR_SAVE: cannot initialise '%s': %s",
++                             s->snor_user_save, strerror(errno));
++                exit(1);
++            }
++        }
++    }
++    s->snor_save_fd = fd;
++    s->snor_save.notify = z63_snor_user_save_exit;
++    qemu_add_exit_notifier(&s->snor_save);
++    error_report("Z63_SNOR_SAVE: '%s' written out (0x%x bytes) and kept in "
++                 "step with the erase/page-program path", s->snor_user_save,
++                 Z63_SNOR_USER_SIZE);
++}
++
+ static const MemoryRegionOps z63_snor_user_ops = {
+     .read = z63_snor_user_read,
+     .write = z63_snor_user_write,
+@@ -4671,6 +4789,14 @@ static void z63_init(MachineState *machine)
+                      "and how the file was produced.",
+                      s->snor_user_file, Z63_SNOR_USER_SIZE);
+     }
++    /* snor-user-save=: the output side of the region above. Written out
++     * from the image this run started with, then kept in step with the
++     * erase/program path (z63_snor_user_save_range). */
++    s->snor_save_fd = -1;
++    if (s->snor_user_save) {
++        z63_snor_user_save_open(s);
++    }
++
+     memory_region_init_io(&s->snor_user, OBJECT(machine), &z63_snor_user_ops,
+                           s, "z63-snor-user", Z63_SNOR_USER_SIZE);
+     memory_region_add_subregion_overlap(sysmem, Z63_SNOR_USER_BASE,
+@@ -4679,6 +4805,12 @@ static void z63_init(MachineState *machine)
+     z63_nor_init(OBJECT(machine), sysmem, &s->nor, &s->snor_data,
+                  Z63_SNOR_USER_BASE - Z63_NOR_FLASH_VA, Z63_SNOR_USER_SIZE);
+ 
++    /* The controller owns those bytes; give it the write-back, if any. */
++    if (s->snor_save_fd >= 0) {
++        s->nor.save = z63_snor_user_save_range;
++        s->nor.save_opaque = s;
++    }
++
+     /* A small scratch page around the boot header in case the boot ROM
+      * re-reads it from an SRAM alias; harmless if never touched. */
+     memory_region_init_ram(&s->boot_header_ram, NULL, "z63-boot-header",
+@@ -5569,6 +5701,22 @@ static void z63_prop_set_snor_user(Object *obj, const char *value,
+     s->snor_user_file = g_strdup(value);
+ }
+ 
++static char *z63_prop_get_snor_user_save(Object *obj, Error **errp)
++{
++    NikonZ63State *s = NIKON_Z63(obj);
++
++    return g_strdup(s->snor_user_save);
++}
++
++static void z63_prop_set_snor_user_save(Object *obj, const char *value,
++                                        Error **errp)
++{
++    NikonZ63State *s = NIKON_Z63(obj);
++
++    g_free(s->snor_user_save);
++    s->snor_user_save = g_strdup(value);
++}
++
+ static bool z63_prop_get_noc_windows(Object *obj, Error **errp)
+ {
+     return NIKON_Z63(obj)->noc_windows;
+@@ -6241,6 +6389,19 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
+         "z63-tools/snor_user_extract.py instead takes the real content out "
+         "of a full NOR dump, which is per-unit data from a particular body. "
+         "This board cannot tell the two apart; the tools record which.");
++    object_class_property_add_str(oc, "snor-user-save",
++                                  z63_prop_get_snor_user_save,
++                                  z63_prop_set_snor_user_save);
++    object_class_property_set_description(oc, "snor-user-save",
++        "A file to keep the SNOR_USER body in. The board writes it out in "
++        "full at machine start, from whatever -machine snor-user= supplied, "
++        "and then writes back every completed erase and page program, so "
++        "what the firmware saves survives the run and the file can be handed "
++        "back as -machine snor-user= for a second boot. snor-user= is the "
++        "input side and is never written; this one is the output side, and "
++        "when both are given the file is rewritten from that image. Unset by "
++        "default, which keeps the previous behaviour exactly: the region is "
++        "never written back.");
+     object_class_property_add_str(oc, "nand", z63_prop_get_nand,
+                                   z63_prop_set_nand);
+     object_class_property_set_description(oc, "nand",
+-- 
+2.43.0
+
